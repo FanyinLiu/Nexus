@@ -6,6 +6,7 @@ import {
   type PetPerformanceCue,
   type PresenceLine,
 } from '../features/pet'
+import { shouldDeferProactivePresence } from '../features/pet/presenceDeferral.ts'
 import { getPetModelPreset } from '../features/pet/models.ts'
 import { createRemoteMoodApply } from '../features/pet/moodPublish.ts'
 import { createIdleSequenceController, type IdleSequenceController } from '../features/pet/idleSequence.ts'
@@ -311,13 +312,13 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
       if (now - loadPresenceActivityAt() < proactiveIntervalMs) return
       if (now - loadLastProactivePresenceAt() < proactiveIntervalMs) return
 
-      if (
-        ctx.busyRef.current
-        || ctx.voiceStateRef.current !== 'idle'
-        || ctx.continuousVoiceActiveRef.current
-        || ctx.settingsOpenRef.current
-        || Boolean(ctx.inputRef.current?.trim())
-      ) {
+      if (shouldDeferProactivePresence({
+        busy: ctx.busyRef.current,
+        voiceState: ctx.voiceStateRef.current,
+        continuousVoiceActive: ctx.continuousVoiceActiveRef.current,
+        settingsOpen: ctx.settingsOpenRef.current,
+        input: ctx.inputRef.current,
+      })) {
         proactivePresenceDeferredUntilRef.current = now + PROACTIVE_PRESENCE_RETRY_DELAY_MS
         return
       }
