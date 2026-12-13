@@ -84,3 +84,20 @@ test('architecture boundary audit rejects feature imports from app composition',
     ])
   })
 })
+
+test('process boundaries reject direct imports in both directions but allow shared code', () => {
+  withArchitectureFixture({
+    'electron/main.js': "export { view } from '../src/app/view.ts'\n",
+    'electron/preload.cjs': "require('../src/app/view.ts')\n",
+    'src/app/view.ts': "export const view = import('../../electron/main.js')\n",
+    'shared/data.js': 'export const data = true\n',
+    'electron/data.js': "import '../shared/data.js'\n",
+    'src/lib/data.ts': "import '../../shared/data.js'\n// import '../../electron/main.js'\n",
+  }, (root) => {
+    const report = buildArchitectureBoundaryReport(root)
+    assert.equal(report.summary.errors, 3)
+    assert.deepEqual(report.errors.layerViolations.map(({ file }) => file).sort(), [
+      'electron/main.js', 'electron/preload.cjs', 'src/app/view.ts',
+    ])
+  })
+})
