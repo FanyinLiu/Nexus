@@ -7,12 +7,9 @@ export function buildMotionSafeModelDefinition(
     ...model,
     motionGroups: {
       ...model.motionGroups,
-      // State transitions must not reuse Mao's generic TapBody motion. Keep
-      // that motion exclusively for a real user touch through the hit group.
-      interaction: undefined,
-      listeningStart: undefined,
-      speakingStart: undefined,
-      gestures: {},
+      // Keep authored gestures, but never start a random touch clip
+      // when runtime discovery finds a TapBody group during speech.
+      touchOnly: true,
     },
   }
 }

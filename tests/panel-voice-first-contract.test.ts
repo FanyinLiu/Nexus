@@ -263,8 +263,8 @@ test('late Live2D model loads are destroyed and timeout handles are cleared', as
   )
 
   assert.match(canvasSource, /createLive2DAsyncOwnershipCoordinator/)
-  assert.match(canvasSource, /ownership\.raceModelLoad/)
-  assert.match(canvasSource, /shouldDestroyLateLive2DModel\(\{[\s\S]*?disposed: isDisposed\(\)[\s\S]*?timedOut/)
+  assert.match(canvasSource, /ownership\.runLoad/)
+  assert.match(canvasSource, /ownership\.runLoad\(\s*signal => loadModelWithTextures\([\s\S]*?ownership\.destroyLateModel/)
   assert.match(canvasSource, /await ensureLive2DVendorScripts\(\)[\s\S]*?shouldAbortLive2DBoot\(isDisposed\(\)/)
   assert.match(canvasSource, /document\.addEventListener\('visibilitychange', handleVisibilityChange\)/)
   assert.match(canvasSource, /document\.removeEventListener\('visibilitychange', handleVisibilityChange\)/)

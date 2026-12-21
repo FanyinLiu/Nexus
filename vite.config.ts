@@ -90,6 +90,11 @@ function resolveManualChunk(id: string) {
     return 'settings-ui'
   }
 
+  // Keep Dream-only work behind the dynamic import, outside eager feature groups.
+  if (/\/features\/(?:memory\/(?:dreamProcessing|clustering|reflectionGenerator)|autonomy\/skillDistillation)\.ts$/.test(normalizedId)) {
+    return undefined
+  }
+
   // ── feature runtime chunks ─────────────────────────────────────
   if (normalizedId.includes('/src/features/hearing/')) {
     return 'hearing-runtime'
@@ -97,6 +102,11 @@ function resolveManualChunk(id: string) {
 
   if (normalizedId.includes('/src/features/vision/')) {
     return 'vision-runtime'
+  }
+
+  // Keep decision prompts and guardrails out of startup until an eligible tick.
+  if (/\/features\/autonomy\/v2\/(?:prompts\/|decision|orchestrator|personaGuardrail|repetitionGuard)/.test(normalizedId)) {
+    return undefined
   }
 
   if (normalizedId.includes('/src/features/autonomy/')) {
@@ -140,7 +150,6 @@ function resolveManualChunk(id: string) {
 
   if (
     normalizedId.includes('/src/hooks/useChat.ts')
-    || normalizedId.includes('/src/features/chat/')
     || normalizedId.includes('/src/features/tools/')
     || normalizedId.includes('/src/features/memory/')
     || normalizedId.includes('/src/features/models/providerCatalog.ts')

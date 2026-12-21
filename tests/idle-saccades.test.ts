@@ -9,7 +9,10 @@ test('idle saccades stay parked until the first hop, then hold', () => {
   assert.equal(parked.x, 0)
   assert.ok(state.nextAt > 0)
 
-  const hopped = stepIdleSaccade(state, state.nextAt, true)
+  const at = state.nextAt
+  const half = stepIdleSaccade(state, at + 33, true).x
+  const hopped = { ...stepIdleSaccade(state, at + 66, true) }
+  assert.ok(Math.abs(half - hopped.x / 2) < 1e-8)
   assert.ok(Math.abs(hopped.x) + Math.abs(hopped.y) > 0.02)
   const held = stepIdleSaccade(state, state.nextAt - 10, true)
   assert.equal(held.x, hopped.x)
@@ -20,5 +23,5 @@ test('disabled saccades reset to center', () => {
   stepIdleSaccade(state, 0, true)
   stepIdleSaccade(state, state.nextAt, true)
   const quiet = stepIdleSaccade(state, state.nextAt + 8, false)
-  assert.deepEqual(quiet, { x: 0, y: 0, nextAt: state.nextAt })
+  assert.deepEqual([quiet.x, quiet.y, state.nextAt, state.shift], [0, 0, 0, undefined])
 })

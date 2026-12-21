@@ -5,8 +5,7 @@ import './styles/panel-notifications.css'
 import './styles/panel-toolbar-controls.css'
 import './styles/panel-companion.css'
 import { useAppController } from './controllers'
-import { PetView, PanelView } from './views'
-import { ModelSetupOverlay } from '../features/setup/components/ModelSetupOverlay.tsx'
+import { PetView } from './views/PetView.tsx'
 import { t as translate } from '../i18n/runtime.ts'
 import { formatComponentStackForLog, formatErrorBoundaryDetail } from './errorBoundarySupport.ts'
 
@@ -53,6 +52,10 @@ class AppErrorBoundary extends Component<
     return this.props.children
   }
 }
+
+// Both panel surfaces share a chunk so their focus handlers mount together.
+const PanelView = lazy(() => import('./views/index.ts').then(m => ({ default: m.PanelView })))
+const ModelSetupOverlay = lazy(() => import('./views/index.ts').then(m => ({ default: m.ModelSetupOverlay })))
 
 const SettingsDrawer = lazy(async () => {
   const module = await import('./settingsDrawerEntry')
@@ -101,17 +104,19 @@ function App() {
 
   return (
     <AppErrorBoundary>
-      <PanelView
-        {...controller.panelView}
-        settingsDrawer={settingsDrawer}
-        onboardingGuide={onboardingGuide}
-        modelSetupOverlayOpen={modelSetupOverlayActive}
-      />
-      <ModelSetupOverlay
-        suppressed={competingModalOpen}
-        onVisibilityChange={handleModelSetupVisibilityChange}
-        speechInputProviderId={controller.panelView.settings.speechInputProviderId}
-      />
+      <Suspense fallback={null}>
+        <PanelView
+          {...controller.panelView}
+          settingsDrawer={settingsDrawer}
+          onboardingGuide={onboardingGuide}
+          modelSetupOverlayOpen={modelSetupOverlayActive}
+        />
+        <ModelSetupOverlay
+          suppressed={competingModalOpen}
+          onVisibilityChange={handleModelSetupVisibilityChange}
+          speechInputProviderId={controller.panelView.settings.speechInputProviderId}
+        />
+      </Suspense>
     </AppErrorBoundary>
   )
 }

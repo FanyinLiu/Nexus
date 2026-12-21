@@ -1,6 +1,18 @@
+import { MIN_CANVAS_HEIGHT, MIN_CANVAS_WIDTH } from './layout.ts'
+
+// ResizeObserver owns subsequent changes. Pixi resizeTo also calls render()
+// on window resize, bypassing the hidden canvas playback guard.
+export function canvasSize(host: HTMLElement) {
+  const { width, height } = host.getBoundingClientRect()
+  return { width: Math.max(width, MIN_CANVAS_WIDTH), height: Math.max(height, MIN_CANVAS_HEIGHT) }
+}
+
 type Live2DApplicationOptions = {
-  autoStart: true
-  resizeTo: HTMLElement
+  canvas?: HTMLCanvasElement
+  context?: WebGL2RenderingContext
+  autoStart: false
+  width: number
+  height: number
   backgroundAlpha: 0
   antialias: true
   premultipliedAlpha: false
@@ -36,11 +48,23 @@ export type Live2DContextRecoveryDecision = {
  * produces white fringe pixels when Electron composites Live2D on macOS.
  */
 export function createLive2DApplicationOptions(
-  resizeTo: HTMLElement,
+  host: HTMLElement,
 ): Live2DApplicationOptions {
+  // Cubism draws in layer order and clips with color textures. This canvas
+  // has no Pixi masks or 3D stage, so skip multisampled depth and stencil.
+  // Let Pixi choose its usual fallback when WebGL 2 is unavailable.
+  const canvas = host.ownerDocument?.createElement('canvas')
+  const context = canvas?.getContext('webgl2', {
+    alpha: true,
+    antialias: true,
+    premultipliedAlpha: false,
+    depth: false,
+    stencil: false,
+  })
   return {
-    autoStart: true,
-    resizeTo,
+    ...(context ? { canvas, context } : {}),
+    autoStart: false,
+    ...canvasSize(host),
     backgroundAlpha: 0,
     antialias: true,
     premultipliedAlpha: false,
@@ -113,4 +137,23 @@ export function planLive2DContextRecovery(
     action: 'restart',
     attempts: normalizedAttempts + 1,
   }
+}
+
+// Let Pixi finish its queued render. A hidden window can suspend either
+// frame indefinitely, so race the frames against a single cleanup task.
+export function deferLive2DTeardown(destroy: () => void) {
+  if (document.hidden) {
+    window.setTimeout(destroy, 0)
+    return
+  }
+  let frame = window.requestAnimationFrame(() => {
+    frame = window.requestAnimationFrame(() => {
+      window.clearTimeout(fallback)
+      destroy()
+    })
+  })
+  const fallback = window.setTimeout(() => {
+    window.cancelAnimationFrame(frame)
+    destroy()
+  }, 250)
 }

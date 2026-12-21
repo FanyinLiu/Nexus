@@ -1,6 +1,5 @@
+import { Live2DCanvas } from '../pet/components/LazyLive2DCanvas.tsx'
 import {
-  Suspense,
-  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -16,6 +15,7 @@ import type {
   AssistantRuntimeActivity,
   PetDialogBubbleState,
   PetMood,
+  PetPerformanceCue,
   PetTouchZone,
   RuntimeStateSnapshot,
   SpeechLevelSource,
@@ -50,16 +50,12 @@ import {
 } from './state.ts'
 import './companion-v2.css'
 
-const Live2DCanvas = lazy(async () => {
-  const module = await import('../pet/components/Live2DCanvas')
-  return { default: module.Live2DCanvas }
-})
-
 export type FramelessCompanionSurfaceProps = {
   settings: AppSettings
   petModel: PetModelDefinition
   pet: {
     mood: PetMood
+    petPerformanceCue?: PetPerformanceCue | null
     petTapActive: boolean
     petTouchZone: PetTouchZone | null
     gazeTarget: GazeTarget
@@ -494,23 +490,21 @@ export function FramelessCompanionSurface({
           singleClickGateRef.current ?? undefined,
         )}
       >
-        <Suspense fallback={null}>
-          <Live2DCanvas
-            modelDefinition={motionSafeModel}
-            mood={phase === 'thinking' ? 'thinking' : pet.mood}
-            touchZone={pet.petTapActive ? pet.petTouchZone : null}
-            isListening={phase === 'listening'}
-            isSpeaking={phase === 'speaking'}
-            speechLevelSource={voice.speechLevelSource}
-            gazeTarget={pet.gazeTarget}
-            typingActivity={pet.typingActivity}
-            mouseNearGlance={pet.mouseNearGlance}
-            onModelBoundsChange={pet.setModelBounds}
-            performanceCue={null}
-            placement="pet-stage"
-            paused={paused}
-          />
-        </Suspense>
+        <Live2DCanvas
+          modelDefinition={motionSafeModel}
+          mood={phase === 'thinking' ? 'thinking' : pet.mood}
+          touchZone={pet.petTapActive ? pet.petTouchZone : null}
+          isListening={phase === 'listening'}
+          isSpeaking={phase === 'speaking'}
+          speechLevelSource={voice.speechLevelSource}
+          gazeTarget={pet.gazeTarget}
+          typingActivity={pet.typingActivity}
+          mouseNearGlance={pet.mouseNearGlance}
+          onModelBoundsChange={pet.setModelBounds}
+          performanceCue={pet.petPerformanceCue ?? null}
+          placement="pet-stage"
+          paused={paused}
+        />
       </div>
 
       {showCaption ? (

@@ -12,7 +12,7 @@ import {
   readTypingStatus,
   shouldPublishTypingActivity,
   typingIntensityFromRate,
-  typingPresenceOffset,
+  typingGazeBias,
 } from '../src/features/desktopPresence/typingPresence.ts'
 
 const KEY_A = 30
@@ -118,14 +118,9 @@ test('typing intensity keeps a still settle and never pulses the rig', () => {
   assert.equal(typingIntensityFromRate(0), 0)
   assert.equal(typingIntensityFromRate(8), 1)
   assert.equal(typingIntensityFromRate(20), 1)
-  const idle = typingPresenceOffset(0)
-  assert.deepEqual(idle, { bodyAngleX: 0, angleZ: 0, mouthOpen: 0, gazeYBias: 0, breath: 0 })
-  const active = typingPresenceOffset(1)
-  assert.ok(active.gazeYBias > 0)
-  assert.equal(active.bodyAngleX, 0)
-  assert.equal(active.angleZ, 0)
-  assert.equal(active.mouthOpen, 0)
-  assert.equal(active.breath, 0)
+  assert.equal(typingGazeBias(0), 0)
+  assert.equal(typingGazeBias(1), 0.11)
+  assert.equal(typingGazeBias(2), typingGazeBias(1))
   assert.equal(shouldPublishTypingActivity(
     { active: true, keysPerSecond: 3.2 },
     { active: true, keysPerSecond: 3.4 },

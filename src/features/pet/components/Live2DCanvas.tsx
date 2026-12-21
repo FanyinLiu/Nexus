@@ -10,11 +10,13 @@ import {
 } from '../models.ts'
 import type { PetPerformanceCue } from '../performance.ts'
 import { suspendCubismEyeBlink } from './live2d/blink.ts'
-import { createExpressionWriteQueue, type ExpressionWriteQueue, resolveExpressionSlot, resolveGestureGroup, resolveMotionGroup } from './live2d/expressions.ts'
-import { applyLive2DFrame, createPetFrameState, type FrameRenderState } from './live2d/frameRender.ts'
-import { layoutLive2DModel, MIN_CANVAS_HEIGHT, MIN_CANVAS_WIDTH } from './live2d/layout.ts'
+import { createExpressionWriteQueue, type ExpressionWriteQueue, resolveExpressionSlot, resolveGestureGroup, resolveHeadGesture, resolveMotionGroup } from './live2d/expressions.ts'
+import { applyLive2DFrame, createPetFrameState } from './live2d/frameRender.ts'
+import { layoutLive2DModel } from './live2d/layout.ts'
 import {
+  canvasSize,
   createLive2DApplicationOptions,
+  deferLive2DTeardown,
   planLive2DContextRecovery,
   planLive2DVisibilityRecovery,
   resolveLive2DBootFrameWait,
@@ -30,17 +32,16 @@ import {
   syncLive2DPlayback,
   shouldAbortLive2DBoot,
   shouldContinueLive2DModelAttempt,
-  shouldDestroyLateLive2DModel,
   trackLive2DAsyncHandle,
 } from './live2d/lifecycle.ts'
 import {
   resolveAssetPath,
   type GazeTarget,
   type Live2DModelHandle,
-  type MotionPreloadValue,
+  type Live2DModelLoader,
   type PixiApplication,
 } from './live2d/types.ts'
-import { ensureLive2DVendorScripts } from './live2d/vendor.ts'
+import { ensureLive2DVendorScripts, loadModelWithTextures } from './live2d/vendor.ts'
 
 const MODEL_LOAD_TIMEOUT_MS = 15_000
 const MODEL_LOAD_MAX_ATTEMPTS = 3
@@ -88,7 +89,6 @@ export function Live2DCanvas({
   const modelTickerCleanupRef = useRef<(() => void) | null>(null)
   const resizeObserverRef = useRef<ResizeObserver | null>(null)
   const cleanupBeforeModelUpdateRef = useRef<(() => void) | null>(null)
-  const currentExpressionRef = useRef<string | null>(null)
   const expressionQueueRef = useRef<ExpressionWriteQueue | null>(null)
   const currentExpressionSlotRef = useRef<PetExpressionSlot>('idle')
   const lastMotionKeyRef = useRef('')
@@ -102,10 +102,9 @@ export function Live2DCanvas({
     x: clamp(gazeTarget.x, -1, 1),
     y: clamp(gazeTarget.y, -1, 1),
   })
-  const frameStateRef = useRef<FrameRenderState>(createPetFrameState())
   const contextRecoveryAttemptsRef = useRef(0)
   const modelDefinitionRef = useRef(modelDefinition)
-  const activeModelDefinitionRef = useRef(buildRuntimePetModelDefinition(modelDefinition))
+  const activeModelDefinitionRef = useRef(modelDefinition)
   const [error, setError] = useState<string | null>(null)
   const [modelReady, setModelReady] = useState(false)
   const [runtimeRevision, setRuntimeRevision] = useState(0)
@@ -139,7 +138,7 @@ export function Live2DCanvas({
 
   useEffect(() => {
     pausedRef.current = paused
-    syncPlayback(appRef.current, false)
+    if (modelRef.current) syncPlayback(appRef.current, false)
   }, [paused, syncPlayback])
 
   // Mirror latest props into refs from effects (not render) — readers are the
@@ -174,7 +173,6 @@ export function Live2DCanvas({
       queue = createExpressionWriteQueue((expressionName) => {
         const model = modelRef.current
         if (!model) return undefined
-        currentExpressionRef.current = expressionName
         return model.expression(expressionName)
       })
       expressionQueueRef.current = queue
@@ -216,20 +214,6 @@ export function Live2DCanvas({
     })
   }, [typingQuietRef])
 
-  const syncVisualState = useCallback((nextExpressionSlot: PetExpressionSlot) => {
-    const previousExpressionSlot = currentExpressionSlotRef.current
-    currentExpressionSlotRef.current = nextExpressionSlot
-
-    const expressionMap = activeModelDefinitionRef.current.expressionMap
-    const expressionName = expressionMap[nextExpressionSlot] ?? expressionMap.idle
-
-    applyExpression(expressionName)
-
-    if (previousExpressionSlot === nextExpressionSlot) return
-
-    triggerMotion(nextExpressionSlot)
-  }, [applyExpression, triggerMotion])
-
   const layoutModel = useCallback((model: Live2DModelHandle, app: PixiApplication) => {
     layoutLive2DModel({
       model,
@@ -243,29 +227,35 @@ export function Live2DCanvas({
     const internalModel = (model as Live2DModelHandle).internalModel
     if (!internalModel) return
 
-    const handleBeforeModelUpdate = () => {
-      applyLive2DFrame({
-        modelDefinition: activeModelDefinitionRef.current,
-        internalModel,
-        activeExpressionSlot: currentExpressionSlotRef.current,
-        gazeTarget: gazeTargetRef.current,
-        typingIntensity: typingIntensityRef.current,
-        mouseNearGlance: mouseNearGlanceRef.current,
-        speechLevelTarget: isSpeakingRef.current
-          ? (speechLevelSourceRef.current?.current ?? speechLevelTargetRef.current)
-          : 0,
-        performanceCue: performanceCueRef.current,
-        performanceCueStartedAt: performanceCueStartedAtRef.current,
-        state: frameStateRef.current,
-      })
+    const state = createPetFrameState(internalModel.coreModel)
+    const ticker = appRef.current?.ticker
+    if (ticker && !ticker.maxFPS) state.ticker = ticker
+    // One live view per rig. Read current refs without allocating a frame packet.
+    const frame = {
+      internalModel,
+      state,
+      get modelDefinition() { return activeModelDefinitionRef.current },
+      get activeExpressionSlot() { return currentExpressionSlotRef.current },
+      get gazeTarget() { return gazeTargetRef.current },
+      get typingIntensity() { return typingIntensityRef.current },
+      get typingQuiet() { return typingQuietRef.current },
+      get mouseNearGlance() { return mouseNearGlanceRef.current },
+      get speaking() { return isSpeakingRef.current },
+      get speechLevelTarget() {
+        return isSpeakingRef.current ? (speechLevelSourceRef.current?.current ?? speechLevelTargetRef.current) : 0
+      },
+      get performanceCue() { return performanceCueRef.current },
+      get performanceCueStartedAt() { return performanceCueStartedAtRef.current },
     }
+    const handleBeforeModelUpdate = () => applyLive2DFrame(frame)
 
     internalModel.on?.('beforeModelUpdate', handleBeforeModelUpdate)
     cleanupBeforeModelUpdateRef.current = () => {
+      if (state.ticker) state.ticker.maxFPS = 0
       internalModel.off?.('beforeModelUpdate', handleBeforeModelUpdate)
       internalModel.removeListener?.('beforeModelUpdate', handleBeforeModelUpdate)
     }
-  }, [mouseNearGlanceRef, typingIntensityRef])
+  }, [mouseNearGlanceRef, typingIntensityRef, typingQuietRef])
 
   useEffect(() => {
     activeModelDefinitionRef.current = buildRuntimePetModelDefinition(modelDefinition)
@@ -273,7 +263,7 @@ export function Live2DCanvas({
   }, [modelDefinition])
 
   useEffect(() => {
-    if (!modelReady) return
+    if (!modelReady || paused) return
 
     const nextSlot = resolveExpressionSlot(
       mood,
@@ -291,13 +281,12 @@ export function Live2DCanvas({
     // Debounce motion triggers to prevent rapid state transitions
     // (listening→thinking→speaking) from causing twitchy animations
     const timerId = window.setTimeout(() => {
-      syncVisualState(resolveExpressionSlot(
-        mood,
-        touchZone,
-        isListening,
-        isSpeaking,
-        performanceCue?.expressionSlot,
-      ))
+      if (pausedRef.current || document.hidden) return
+      applyExpression(expressionName)
+      if (currentExpressionSlotRef.current === nextSlot) return
+      currentExpressionSlotRef.current = nextSlot
+      // An explicit gesture owns this transition even if it arrived while paused.
+      if (!performanceCue?.gestureName) triggerMotion(nextSlot)
     }, 120)
 
     return () => window.clearTimeout(timerId)
@@ -307,33 +296,40 @@ export function Live2DCanvas({
     isSpeaking,
     modelReady,
     mood,
+    paused,
     performanceCue,
-    syncVisualState,
+    triggerMotion,
     touchZone,
   ])
 
   useEffect(() => {
-    if (!modelReady || !performanceCue) return
+    // Resuming updates the expression above, but must not replay a one-shot clip.
+    if (!modelReady || !performanceCue || pausedRef.current) return
 
     // Inline [motion:wave] tags: look up the model-declared gesture group
     // and fire it directly. Unknown gesture name → silent no-op so personas
     // targeting richer models don't break on gesture-poor models.
     const gestureName = performanceCue.gestureName
+    if (resolveHeadGesture(activeModelDefinitionRef.current, gestureName)) return
     if (gestureName && !typingQuietRef.current) {
       const model = modelRef.current
       const gestureGroup = resolveGestureGroup(activeModelDefinitionRef.current, gestureName)
       if (model && gestureGroup) {
-        void model.motion(gestureGroup).catch((caught) => {
+        const { group, index } = typeof gestureGroup === 'string'
+          ? { group: gestureGroup, index: undefined } : gestureGroup
+        // FORCE gives an explicit gesture precedence over a background clip.
+        void model.motion(group, index, 3).catch((caught) => {
           console.warn('[Live2D] gesture-trigger-failed', {
             gestureName,
             gestureGroup,
             error: caught instanceof Error ? caught.message : String(caught),
           })
         })
+        return
       }
     }
 
-    // Let syncVisualState handle expression; only force-trigger if motionSlot
+    // Only force-trigger if motionSlot
     // differs from the expression slot to avoid double-triggering the same motion.
     const motionSlot = performanceCue.motionSlot
     if (motionSlot && motionSlot !== performanceCue.expressionSlot) {
@@ -342,31 +338,23 @@ export function Live2DCanvas({
   }, [modelReady, performanceCue, triggerMotion, typingQuietRef])
 
   useEffect(() => {
-    performanceCueRef.current = performanceCue
-    performanceCueStartedAtRef.current = performanceCue ? performance.now() : 0
+    performanceCueRef.current = pausedRef.current ? null : performanceCue
+    performanceCueStartedAtRef.current = performanceCueRef.current ? performance.now() : 0
   }, [performanceCue])
 
   useEffect(() => {
     const ownership = createLive2DAsyncOwnershipCoordinator()
     const modelDefinitionAtBoot = modelDefinitionRef.current
     let attempts = 0
-    let handleVisibilityChange: (() => void) | null = null
+    let handleVisibilityChange: (() => boolean) | null = null
     let detachContextLossListener: (() => void) | null = null
     const pendingTimeoutIds = new Set<number>()
     const pendingRafIds = new Set<number>()
-    const frameState = frameStateRef.current
     const bootStartedAt = performance.now()
     let runtimeDestroyScheduled = false
 
     function isDisposed() {
       return ownership.isDisposed
-    }
-
-    function clearPendingBootWork() {
-      clearLive2DAsyncHandles(pendingTimeoutIds, (id) => window.clearTimeout(id))
-      clearLive2DAsyncHandles(pendingRafIds, (id) => window.cancelAnimationFrame(id))
-      // Settle waits + reject load races exactly once (see lifecycle coordinator).
-      ownership.dispose()
     }
 
     function waitForTimeout(ms: number) {
@@ -422,10 +410,24 @@ export function Live2DCanvas({
       await waitForAnimationFrame(wait.timeoutMs)
     }
 
+    function clearPendingBootWork() {
+      clearLive2DAsyncHandles(pendingTimeoutIds, (id) => window.clearTimeout(id))
+      clearLive2DAsyncHandles(pendingRafIds, (id) => window.cancelAnimationFrame(id))
+      // Settle waits + reject load races exactly once (see lifecycle coordinator).
+      ownership.dispose()
+    }
+
     function destroyOwnedRuntime(deferUntilNextFrame = false) {
       if (runtimeDestroyScheduled) return
+      runtimeDestroyScheduled = true
+      if (!isDisposed()) clearPendingBootWork()
       const activeApp = appRef.current
       const activeModel = modelRef.current
+      const debug = window.__desktopPetLive2DDebug
+      if (debug && activeApp && debug.app === activeApp) {
+        debug.app = null
+        debug.model = null
+      }
       activeApp?.stop()
       detachContextLossListener?.()
       detachContextLossListener = null
@@ -450,9 +452,7 @@ export function Live2DCanvas({
       ownedCanvas?.parentNode?.removeChild(ownedCanvas)
 
       const finalizeDestroy = () => {
-        // Flush one empty stage while the WebGL context is still valid. Waiting
-        // until the next browser frame lets Pixi finish the render that was
-        // already in flight when React removed the Live2D component.
+        // Flush the empty stage before releasing the context.
         if (activeApp) {
           try {
             activeApp.renderer.render(activeApp.stage)
@@ -467,35 +467,27 @@ export function Live2DCanvas({
         })
       }
 
-      if (deferUntilNextFrame && activeApp) {
-        runtimeDestroyScheduled = true
-        // A settings commit can unmount Live2D while Pixi's current ticker
-        // callback is still unwinding. Two frame boundaries guarantee that
-        // callback and its queued renderer pass have both finished before the
-        // Cubism renderer releases WebGL objects.
-        window.requestAnimationFrame(() => window.requestAnimationFrame(finalizeDestroy))
-        return
-      }
-      runtimeDestroyScheduled = true
-      finalizeDestroy()
+      if (deferUntilNextFrame && activeApp) deferLive2DTeardown(finalizeDestroy)
+      else finalizeDestroy()
     }
 
     async function boot() {
       if (shouldAbortLive2DBoot(isDisposed(), Boolean(containerRef.current))) return
 
-      async function loadModelWithRetry(
-        Live2DModelCtor: {
-          from: (
-            source: string,
-            options?: {
-              autoInteract?: boolean
-              autoUpdate?: boolean
-              motionPreload?: MotionPreloadValue
-              checkMocConsistency?: boolean
-            },
-          ) => Promise<Live2DModelType>
-        },
-      ) {
+      let manifest: CubismModelFile | null = null
+
+      function scheduleDeadline(abort: () => void) {
+        const timer = window.setTimeout(abort, MODEL_LOAD_TIMEOUT_MS)
+        return () => window.clearTimeout(timer)
+      }
+
+      async function readManifest(signal: AbortSignal): Promise<CubismModelFile | null> {
+        const response = await fetch(resolvedModelPath, { signal })
+        if (!response.ok || shouldAbortLive2DBoot(isDisposed(), Boolean(containerRef.current))) return null
+        return response.json()
+      }
+
+      async function loadModelWithRetry(Live2DModelCtor: Live2DModelLoader) {
         let lastError: unknown = null
 
         for (let attempt = 1; attempt <= MODEL_LOAD_MAX_ATTEMPTS; attempt += 1) {
@@ -508,8 +500,6 @@ export function Live2DCanvas({
           }
 
           attempts = attempt
-          let timedOut = false
-          let timeoutId: number | null = null
           try {
             setDebugState({ phase: `loading-model-${attempt}` })
             setDebugState({ attempts: attempt })
@@ -524,30 +514,14 @@ export function Live2DCanvas({
               break
             }
 
-            const model = await ownership.raceModelLoad({
-              loadPromise: Live2DModelCtor.from(resolvedModelPath, {
-                autoInteract: false,
-                autoUpdate: false,
-                motionPreload: window.PIXI?.live2d?.MotionPreloadStrategy?.NONE ?? 'NONE',
-                // Reject a malformed .moc3 in Cubism Core instead of loading a
-                // model that would fail later during rendering.
-                checkMocConsistency: true,
-              }),
-              shouldDiscard: () => shouldDestroyLateLive2DModel({
-                disposed: isDisposed(),
-                timedOut,
-              }),
-              registerAbort: (abort) => {
-                timeoutId = trackLive2DAsyncHandle(
-                  pendingTimeoutIds,
-                  window.setTimeout(() => {
-                    timedOut = true
-                    pendingTimeoutIds.delete(timeoutId as number)
-                    abort(new Error('Live2D model load timed out.'))
-                  }, MODEL_LOAD_TIMEOUT_MS),
-                )
-              },
-            })
+            // The plugin accepts parsed settings with a base URL. A retry
+            // must fetch fresh settings after a failed or interrupted load.
+            const source = attempt === 1 && manifest ? { ...manifest, url: resolvedModelPath } : resolvedModelPath
+            const model = await ownership.runLoad(
+              signal => loadModelWithTextures(Live2DModelCtor, source, signal),
+              scheduleDeadline,
+              ownership.destroyLateModel,
+            )
 
             if (shouldAbortLive2DBoot(isDisposed(), Boolean(containerRef.current))) {
               ownership.destroyLateModel(model)
@@ -569,11 +543,6 @@ export function Live2DCanvas({
               phase: `loading-model-retry-${attempt}`,
               error: caught instanceof Error ? caught.message : 'unknown-error',
             })
-          } finally {
-            if (timeoutId !== null) {
-              pendingTimeoutIds.delete(timeoutId)
-              window.clearTimeout(timeoutId)
-            }
           }
         }
 
@@ -622,10 +591,10 @@ export function Live2DCanvas({
         bootContainer.dataset.live2dPhase = 'booting'
         bootContainer.dataset.live2dModelId = modelDefinitionAtBoot.id
         bootContainer.dataset.live2dError = '0'
-        currentExpressionRef.current = null
         expressionQueueRef.current?.reset()
         activeModelDefinitionRef.current = buildRuntimePetModelDefinition(modelDefinitionAtBoot)
 
+        const pendingManifest = ownership.runLoad(readManifest, scheduleDeadline).catch(() => null)
         await ensureLive2DVendorScripts()
         const containerAfterVendor = containerRef.current
         if (shouldAbortLive2DBoot(isDisposed(), Boolean(containerAfterVendor)) || !containerAfterVendor) return
@@ -633,14 +602,12 @@ export function Live2DCanvas({
         containerAfterVendor.dataset.live2dVendorMs = (vendorReadyAt - bootStartedAt).toFixed(1)
         setDebugState({ vendorReadyAt })
 
+        manifest = await pendingManifest
+        if (shouldAbortLive2DBoot(isDisposed(), Boolean(containerRef.current))) return
         try {
-          const modelResponse = await fetch(resolvedModelPath)
-          if (shouldAbortLive2DBoot(isDisposed(), Boolean(containerRef.current))) return
-          if (modelResponse.ok) {
-            const modelFile = (await modelResponse.json()) as CubismModelFile
-            if (shouldAbortLive2DBoot(isDisposed(), Boolean(containerRef.current))) return
-            activeModelDefinitionRef.current = buildRuntimePetModelDefinition(modelDefinitionAtBoot, modelFile)
-            const resourceSummary = summarizeCubismDeclaredResources(modelFile)
+          if (manifest) {
+            activeModelDefinitionRef.current = buildRuntimePetModelDefinition(modelDefinitionAtBoot, manifest)
+            const resourceSummary = summarizeCubismDeclaredResources(manifest)
             const resourceContainer = containerRef.current
             if (resourceContainer) {
               resourceContainer.dataset.live2dResourceStatus = modelDefinitionAtBoot.compatibility?.status
@@ -772,23 +739,19 @@ export function Live2DCanvas({
           })
           if (action === 'stop') {
             app.stop()
-            return
+            return true
           }
           if (action === 'restart') {
             // Electron can restore an occluded window after the GPU process
             // dropped the context without a fresh webglcontextlost delivery.
             recoverContext()
-            return
+            return false
           }
-          app.start()
+          if (modelRef.current) app.start()
+          return true
         }
         document.addEventListener('visibilitychange', handleVisibilityChange)
-        // Respect the document's current visibility; do not invent a visible start
-        // when the host document is already hidden.
-        handleVisibilityChange()
-
-        const { width, height } = containerAfterApp.getBoundingClientRect()
-        app.renderer.resize(Math.max(width, MIN_CANVAS_WIDTH), Math.max(height, MIN_CANVAS_HEIGHT))
+        if (!handleVisibilityChange()) return
 
         const model = await loadModelWithRetry(Live2DModel)
         const containerAfterModel = containerRef.current
@@ -838,8 +801,9 @@ export function Live2DCanvas({
           modelReadyAt,
           readyMs: modelReadyAt - bootStartedAt,
         })
+        // Start only after binding the model, using current visibility and pause state.
+        if (!handleVisibilityChange()) return
         setModelReady(true)
-        Object.assign(frameState, createPetFrameState())
 
         resizeObserverRef.current = new ResizeObserver(() => {
           if (isDisposed()) return
@@ -849,11 +813,8 @@ export function Live2DCanvas({
 
           if (!activeContainer || !activeApp || !activeModel) return
 
-          const nextBounds = activeContainer.getBoundingClientRect()
-          activeApp.renderer.resize(
-            Math.max(nextBounds.width, MIN_CANVAS_WIDTH),
-            Math.max(nextBounds.height, MIN_CANVAS_HEIGHT),
-          )
+          const { width, height } = canvasSize(activeContainer)
+          activeApp.renderer.resize(width, height)
           layoutModel(activeModel as Live2DModelHandle, activeApp)
           publishModelBounds()
         })
@@ -903,13 +864,11 @@ export function Live2DCanvas({
       // Cleanup only invalidates ownership and destroys resources — no React state.
       clearPendingBootWork()
       destroyOwnedRuntime(true)
-      currentExpressionRef.current = null
       currentExpressionSlotRef.current = 'idle'
       lastMotionKeyRef.current = ''
       lastMotionAtRef.current = 0
       performanceCueRef.current = null
       performanceCueStartedAtRef.current = 0
-      Object.assign(frameState, createPetFrameState())
       window.__desktopPetLive2DDebug = {
         phase: 'destroyed',
         error: null,

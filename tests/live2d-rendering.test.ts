@@ -11,11 +11,12 @@ import {
 } from '../src/features/pet/components/live2d/rendering.ts'
 
 test('Live2D Pixi options preserve straight alpha for transparent Electron compositing', () => {
-  const host = {} as HTMLElement
+  const host = { getBoundingClientRect: () => ({ width: 320, height: 200 }) } as HTMLElement
 
   assert.deepEqual(createLive2DApplicationOptions(host), {
-    autoStart: true,
-    resizeTo: host,
+    autoStart: false,
+    width: 320,
+    height: 360,
     backgroundAlpha: 0,
     antialias: true,
     premultipliedAlpha: false,
@@ -25,7 +26,7 @@ test('Live2D Pixi options preserve straight alpha for transparent Electron compo
 })
 
 test('Live2D canvas disables Pixi texture GC so cached WebGL handles stay valid', () => {
-  const options = createLive2DApplicationOptions({} as HTMLElement)
+  const options = createLive2DApplicationOptions({ getBoundingClientRect: () => ({ width: 400, height: 600 }) } as HTMLElement)
   // Live2D draws through raw WebGL, so Pixi GC treats its textures as idle and
   // deletes them after the idle window. Binding those deleted handles is the
   // source of the post-restore INVALID_OPERATION flood.

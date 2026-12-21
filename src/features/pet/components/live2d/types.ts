@@ -4,9 +4,25 @@
 
 import type { Live2DModel as Live2DModelType } from '@jannchie/pixi-live2d-display/cubism4'
 
+import type { CubismModelFile } from '../../models.ts'
+
 type PixiRuntime = typeof import('pixi.js')
 export type PixiApplication = import('pixi.js').Application
 export type MotionPreloadValue = number | string
+
+export type Live2DModelLoader = {
+  fromSync: (
+    source: string | (CubismModelFile & { url: string }),
+    options?: {
+      autoInteract?: boolean
+      autoUpdate?: boolean
+      motionPreload?: MotionPreloadValue
+      checkMocConsistency?: boolean
+      onLoad: () => void
+      onError: (error: unknown) => void
+    },
+  ) => Live2DModelType
+}
 
 export type GazeTarget = {
   x: number
@@ -14,10 +30,16 @@ export type GazeTarget = {
 }
 
 export type CubismCoreModel = {
+  getParameterValueByIndex?: (index: number) => number
+  getParameterValueById?: (id: string) => number
+  getParameterIndex?: (id: string) => number
+  addParameterValueByIndex?: (index: number, value: number) => void
   addParameterValueById?: (parameterId: string, value: number, weight?: number) => void
 }
 
 type InternalFocusController = {
+  x: number
+  y: number
   focus: (x: number, y: number, instant?: boolean) => void
 }
 
@@ -51,17 +73,7 @@ declare global {
           IDLE?: MotionPreloadValue
           ALL?: MotionPreloadValue
         }
-        Live2DModel?: {
-          from: (
-            source: string,
-            options?: {
-              autoInteract?: boolean
-              autoUpdate?: boolean
-              motionPreload?: MotionPreloadValue
-              checkMocConsistency?: boolean
-            },
-          ) => Promise<Live2DModelType>
-        }
+        Live2DModel?: Live2DModelLoader
       }
     }
     Live2DCubismCore?: unknown

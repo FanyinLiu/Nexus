@@ -8,7 +8,7 @@ import {
 } from '../features/pet'
 import { getPetModelPreset } from '../features/pet/models.ts'
 import { createRemoteMoodApply } from '../features/pet/moodPublish.ts'
-import { createIdleSequenceController, type IdleSequenceController } from '../features/pet/idleSequence.ts'
+import { createIdleSequenceController } from '../features/pet/idleSequence.ts'
 import { admitProactiveMessage } from '../features/autonomy/proactiveEtiquette.ts'
 import { isUserTypingAnywhere } from '../features/autonomy/userTyping.ts'
 import type {
@@ -52,6 +52,7 @@ function getDefaultPetStatusText(continuousVoiceActive = false) {
 }
 
 type UsePetBehaviorContext = {
+  proactivePresenceEnabled: boolean
   settingsRef: React.RefObject<AppSettings>
   busyRef: React.RefObject<boolean>
   voiceStateRef: React.RefObject<VoiceState>
@@ -80,31 +81,29 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [petStatusOverride, locale],
   )
-  const [ambientPresence, setAmbientPresence] = useState<AmbientPresenceState | null>(() => loadAmbientPresence())
+  const [ambientPresence, setAmbientPresence] = useState<AmbientPresenceState | null>(() =>
+    ctx.proactivePresenceEnabled ? loadAmbientPresence() : null,
+  )
   const [mascotHovered, setMascotHovered] = useState(false)
   const [petTapActive, setPetTapActive] = useState(false)
   const [petTouchZone, setPetTouchZone] = useState<PetTouchZone | null>(null)
   const [petHotspotActive, setPetHotspotActive] = useState(false)
   const [mouseNearGlance, setMouseNearGlance] = useState<MouseNearGlance | null>(null)
 
-  const moodRef = useRef<PetMood>(loadPetRuntimeState().mood)
+  const moodRef = useRef<PetMood>(mood)
   const modelBoundsRef = useRef<MouseNearRect | null>(null)
   const petDraggingRef = useRef(false)
   // A snapshot pushed by the other window must update the face here
   // without publishing it back. Publishing the applied value is what
   // makes the two windows chase each other's last mood. The gate resets
   // after that one commit so the next local change publishes again.
-  const moodEchoRef = useRef(createRemoteMoodApply())
-  const idleControllerRef = useRef<IdleSequenceController | null>(null)
+  const [moodEcho] = useState(createRemoteMoodApply)
   const performanceCueTimerRef = useRef<number | null>(null)
-  const performanceCueQueueRef = useRef<PetPerformanceCue[]>([])
   const hoverTimerRef = useRef<number | null>(null)
-  const presenceHistoryRef = useRef<PresenceLine[]>(
-    loadPresenceHistory().map((item) => ({
-      text: item.text,
-      category: item.category,
-    })),
-  )
+  const presenceHistoryRef = useRef<PresenceLine[] | null>(null)
+  if (presenceHistoryRef.current === null) {
+    presenceHistoryRef.current = loadPresenceHistory().map(({ text, category }) => ({ text, category }))
+  }
   const proactivePresenceDeferredUntilRef = useRef(0)
 
   useEffect(() => {
@@ -112,77 +111,57 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
   }, [mood])
 
   useEffect(() => {
-    const shouldPublish = moodEchoRef.current.consumePublish()
+    const shouldPublish = moodEcho.consumePublish()
     savePetRuntimeState({ mood })
     if (!shouldPublish) return
     window.desktopPet?.updateRuntimeState?.({ mood }).catch(() => undefined)
-  }, [mood])
+  }, [mood, moodEcho])
 
   const applyRemoteMood = useCallback((next: PetMood) => {
-    if (!moodEchoRef.current.apply(moodRef.current, next).changed) return
+    if (!moodEcho.apply(moodRef.current, next).changed) return
     setMood(next)
+  }, [moodEcho])
+
+  const stopCueTimer = useCallback(() => {
+    if (performanceCueTimerRef.current !== null) {
+      window.clearTimeout(performanceCueTimerRef.current)
+      performanceCueTimerRef.current = null
+    }
   }, [])
 
   useEffect(() => () => {
-    if (performanceCueTimerRef.current) {
-      window.clearTimeout(performanceCueTimerRef.current)
-    }
-    if (hoverTimerRef.current) {
-      window.clearTimeout(hoverTimerRef.current)
-    }
-    performanceCueQueueRef.current = []
-  }, [])
-
-  const playNextPetPerformanceCue = useCallback(function playNextPetPerformanceCue() {
-    if (performanceCueTimerRef.current) {
-      window.clearTimeout(performanceCueTimerRef.current)
-      performanceCueTimerRef.current = null
-    }
-
-    const nextCue = performanceCueQueueRef.current.shift()
-    if (!nextCue) {
-      setPetPerformanceCue(null)
-      return
-    }
-
-    setPetPerformanceCue(nextCue)
-    performanceCueTimerRef.current = window.setTimeout(() => {
-      performanceCueTimerRef.current = null
-      setPetPerformanceCue((current) => (current?.id === nextCue.id ? null : current))
-      playNextPetPerformanceCue()
-    }, nextCue.durationMs)
-  }, [])
+    stopCueTimer()
+    if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current)
+  }, [stopCueTimer])
 
   const clearPetPerformanceCue = useCallback(() => {
-    if (performanceCueTimerRef.current) {
-      window.clearTimeout(performanceCueTimerRef.current)
-      performanceCueTimerRef.current = null
-    }
-
-    performanceCueQueueRef.current = []
+    stopCueTimer()
     setPetPerformanceCue(null)
-  }, [])
+  }, [stopCueTimer])
 
   const queuePetPerformanceCue = useCallback((cues: Array<Omit<PetPerformanceCue, 'id'>> | null | undefined) => {
-    if (performanceCueTimerRef.current) {
-      window.clearTimeout(performanceCueTimerRef.current)
+    if (!cues?.length) return clearPetPerformanceCue()
+    stopCueTimer()
+    let index = 0
+    let deadline = performance.now()
+    // Keep a single timeline across throttled frames. Skip expired cues
+    // instead of replaying the rest of an old reply when the window wakes.
+    const advance = () => {
+      const now = performance.now()
+      while (index < cues.length) {
+        const cue = cues[index++]
+        if (!Number.isFinite(cue.durationMs) || cue.durationMs <= 0) continue
+        deadline += cue.durationMs
+        if (deadline <= now) continue
+        setPetPerformanceCue({ ...cue, id: createId('pet-cue') })
+        performanceCueTimerRef.current = window.setTimeout(advance, Math.ceil(deadline - now))
+        return
+      }
       performanceCueTimerRef.current = null
+      setPetPerformanceCue(null)
     }
-
-    performanceCueQueueRef.current = []
-    setPetPerformanceCue(null)
-
-    if (!cues?.length) {
-      return
-    }
-
-    performanceCueQueueRef.current = cues.map((cue) => ({
-      ...cue,
-      id: createId('pet-cue'),
-    }))
-
-    playNextPetPerformanceCue()
-  }, [playNextPetPerformanceCue])
+    advance()
+  }, [clearPetPerformanceCue, stopCueTimer])
 
   const updatePetStatus = useCallback((text: string, duration = 2200) => {
     setPetStatusOverride(text)
@@ -264,33 +243,29 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
     updatePetStatus(line.text, duration)
   }, [updatePetStatus])
 
-  // Ambient presence expiry
+  // A startup greeting can still be published while proactive hints are off.
+  // Only reset existing hints on a settings transition, never on every line.
+  const [presenceEnabled, setPresenceEnabled] = useState(ctx.proactivePresenceEnabled)
+  if (presenceEnabled !== ctx.proactivePresenceEnabled) {
+    setPresenceEnabled(ctx.proactivePresenceEnabled)
+    if (!ctx.proactivePresenceEnabled) setAmbientPresence(null)
+  }
+  useEffect(() => {
+    if (presenceEnabled) return
+    proactivePresenceDeferredUntilRef.current = 0
+    saveAmbientPresence(null)
+  }, [presenceEnabled])
+
   useEffect(() => {
     if (!ambientPresence) return
-
     const remaining = Date.parse(ambientPresence.expiresAt) - Date.now()
-    if (remaining <= 0) {
-      dismissAmbientPresence()
-      return
-    }
-
     const timeout = window.setTimeout(() => {
-      const currentPresence = loadAmbientPresence()
-      if (currentPresence?.expiresAt === ambientPresence.expiresAt) {
-        dismissAmbientPresence()
-      }
-    }, remaining)
-
+      // Storage filters expired entries. Clear only this window's old line.
+      setAmbientPresence(current => current === ambientPresence ? null : current)
+      loadAmbientPresence()
+    }, Math.max(0, remaining))
     return () => window.clearTimeout(timeout)
-  }, [ambientPresence, dismissAmbientPresence])
-
-  // Disable proactive presence when setting is off
-  useEffect(() => {
-    if (ctx.settingsRef.current.proactivePresenceEnabled) return
-
-    proactivePresenceDeferredUntilRef.current = 0
-    dismissAmbientPresence()
-  }, [ctx.settingsRef, dismissAmbientPresence])
+  }, [ambientPresence])
 
   // When autonomy is enabled, this random system is bypassed —
   // the autonomy engine handles all ambient messages.
@@ -327,7 +302,7 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
         messages: ctx.messagesRef.current,
         memories: ctx.memoriesRef.current,
         mood: moodRef.current,
-        recentLines: presenceHistoryRef.current,
+        recentLines: presenceHistoryRef.current ?? [],
       })
 
       if (!line) return
@@ -372,31 +347,13 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
     savePresenceActivityAt(Date.now())
   }, [])
 
-  // ── Idle animation sequence ──
   useEffect(() => {
-    if (idleControllerRef.current) {
-      idleControllerRef.current.stop()
-    }
-
-    // Active model's fidget pool is looked up lazily on every tick via
-    // `getPool`. That way switching `petModelId` in Settings picks up the new
-    // pool on the next idle tick instead of needing an app restart.
+    if (ctx.view !== 'pet' || mood !== 'idle') return
     const controller = createIdleSequenceController(
       (cue) => {
-        // Only queue idle animations when truly idle: mood is 'idle',
-        // nothing else is already queued on the performance cue stack,
-        // and the pet window is actually showing (panel view doesn't need
-        // animation).
-        if (
-          moodRef.current === 'idle'
-          && !performanceCueQueueRef.current.length
-          && ctx.view === 'pet'
-        ) {
-          // Idle fidgets wait out typing quiet instead of being dropped, so
-          // the next tick can still pick one once the user pauses.
-          if (isUserTypingAnywhere(ctx.settingsRef.current)) return
-          queuePetPerformanceCue([cue])
-        }
+        // An empty pending queue can still have a final gesture on screen.
+        if (performanceCueTimerRef.current !== null || moodRef.current !== 'idle') return
+        if (!isUserTypingAnywhere(ctx.settingsRef.current)) queuePetPerformanceCue([cue])
       },
       { getPool: () => {
         const modelId = ctx.settingsRef.current?.petModelId
@@ -404,27 +361,14 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
         return preset.id === modelId ? preset.idleFidgets : undefined
       } },
     )
-
-    idleControllerRef.current = controller
-
-    if (mood === 'idle' && ctx.view === 'pet') {
-      controller.start()
+    const syncIdle = () => document.hidden ? controller.stop() : controller.start()
+    document.addEventListener('visibilitychange', syncIdle)
+    syncIdle()
+    return () => {
+      document.removeEventListener('visibilitychange', syncIdle)
+      controller.stop()
     }
-
-    return () => controller.stop()
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Start/stop idle sequence based on mood
-  useEffect(() => {
-    const controller = idleControllerRef.current
-    if (!controller) return
-
-    if (mood === 'idle' && ctx.view === 'pet') {
-      if (!controller.isRunning()) controller.start()
-    } else {
-      if (controller.isRunning()) controller.stop()
-    }
-  }, [mood, ctx.view])
+  }, [ctx.view, ctx.settingsRef, mood, queuePetPerformanceCue])
 
   // Memoize return — otherwise every parent render hands consumers (petView,
   // overlays, useChat ctx.setMood etc.) a new `pet` object, invalidating
@@ -458,7 +402,6 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
     petDraggingRef,
     presenceHistoryRef,
     updatePetStatus,
-    playNextPetPerformanceCue,
     clearPetPerformanceCue,
     queuePetPerformanceCue,
     publishAmbientPresence,
@@ -489,7 +432,6 @@ export function usePetBehavior(ctx: UsePetBehaviorContext) {
     triggerMouseGlance,
     setPetDragging,
     updatePetStatus,
-    playNextPetPerformanceCue,
     clearPetPerformanceCue,
     queuePetPerformanceCue,
     publishAmbientPresence,

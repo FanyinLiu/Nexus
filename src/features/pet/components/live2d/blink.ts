@@ -6,7 +6,7 @@ import {
   BLINK_DOUBLE_CHANCE,
   blinkHash,
   createBlinkLane,
-  stepBlinkEyes,
+  stepBlinkLane,
   type BlinkEyeOpenness,
   type BlinkLane,
 } from '../../blink.ts'
@@ -35,18 +35,20 @@ export function suspendCubismEyeBlink(model: {
   internalModel.eyeBlinkEnabled = false
 }
 
+const blinkOptions = {
+  doubleChance: BLINK_DOUBLE_CHANCE,
+  random: (end: number) => blinkHash(Math.floor(end / 250) * 7 + 40),
+}
+
+function scheduleBlink(now: number) {
+  return now + 2_400 + Math.random() * 3_600
+}
+
 export function updateBlinkEyes(blinkState: BlinkState, now: number): BlinkEyeOpenness {
-  return stepBlinkEyes(
-    blinkState,
-    now,
-    (nowMs) => nowMs + 2_400 + Math.random() * 3_600,
-    {
-      doubleChance: BLINK_DOUBLE_CHANCE,
-      random: () => blinkHash(Math.floor(now / 250) * 7 + 40),
-    },
-  )
+  const open = updateBlink(blinkState, now)
+  return { left: open, right: open }
 }
 
 export function updateBlink(blinkState: BlinkState, now: number) {
-  return updateBlinkEyes(blinkState, now).left
+  return stepBlinkLane(blinkState, now, scheduleBlink, blinkOptions)
 }

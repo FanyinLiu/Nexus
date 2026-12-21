@@ -13,7 +13,6 @@ import {
   syncLive2DPlayback,
   shouldAbortLive2DBoot,
   shouldContinueLive2DModelAttempt,
-  shouldDestroyLateLive2DModel,
   trackLive2DAsyncHandle,
 } from '../src/features/pet/components/live2d/lifecycle.ts'
 
@@ -28,11 +27,12 @@ test('shouldAbortLive2DBoot stops when disposed or container is missing', () => 
   assert.equal(shouldAbortLive2DBoot(true, false), true)
 })
 
-test('shouldDestroyLateLive2DModel covers timeout and dispose', () => {
-  assert.equal(shouldDestroyLateLive2DModel({ disposed: false, timedOut: false }), false)
-  assert.equal(shouldDestroyLateLive2DModel({ disposed: true, timedOut: false }), true)
-  assert.equal(shouldDestroyLateLive2DModel({ disposed: false, timedOut: true }), true)
-  assert.equal(shouldDestroyLateLive2DModel({ disposed: true, timedOut: true }), true)
+const noDeadline = () => () => {}
+
+test('disposed boot rejects new work before invoking its loader', async () => {
+  const ownership = createLive2DAsyncOwnershipCoordinator()
+  ownership.dispose()
+  await assert.rejects(ownership.runLoad(() => assert.fail('loader ran after dispose'), noDeadline), /aborted/)
 })
 
 test('shouldContinueLive2DModelAttempt rejects dispose and out-of-range attempts', () => {
@@ -202,17 +202,14 @@ test('tracked wait settles exactly once when cancelled via settle and dispose', 
   assert.equal(settleCount, 1)
 })
 
-test('aborting multiple pending load races rejects each exactly once while Set mutates', async () => {
+test('aborting multiple pending load races rejects each exactly once on shared cancellation', async () => {
   const ownership = createLive2DAsyncOwnershipCoordinator()
   const outcomes: string[] = []
   const rejectCounts = [0, 0, 0]
 
-  const races = [0, 1, 2].map((index) => ownership.raceModelLoad({
-    loadPromise: new Promise(() => {
-      // Never resolves — only abort path settles.
-    }),
-    shouldDiscard: () => ownership.isDisposed,
-  }).then(
+  const races = [0, 1, 2].map((index) => ownership.runLoad(
+    () => new Promise(() => {}), noDeadline,
+  ).then(
     () => {
       outcomes.push(`fulfilled:${index}`)
     },
@@ -222,7 +219,6 @@ test('aborting multiple pending load races rejects each exactly once while Set m
     },
   ))
 
-  // Allow abort rejecters to register on the coordinator Set.
   await Promise.resolve()
   ownership.dispose()
   await Promise.all(races)
@@ -252,20 +248,10 @@ test('late model after timeout/abort is destroyed once with no unhandled rejecti
       resolveLoad = resolve
     })
 
-    let timedOut = false
-    const race = ownership.raceModelLoad({
-      loadPromise,
-      shouldDiscard: () => shouldDestroyLateLive2DModel({
-        disposed: ownership.isDisposed,
-        timedOut,
-      }),
-      registerAbort: (abort) => {
-        // Simulate timeout winning the race, then a late model resolution.
-        timedOut = true
-        abort(new Error('Live2D model load timed out.'))
-      },
-    })
-
+    const race = ownership.runLoad(() => loadPromise, abort => {
+      queueMicrotask(abort)
+      return () => {}
+    }, ownership.destroyLateModel)
     await assert.rejects(race, /timed out|aborted|Discarded/)
 
     resolveLoad?.({
@@ -295,11 +281,8 @@ test('late model after timeout/abort is destroyed once with no unhandled rejecti
         sharedDestroyCount += 1
       },
     }
-    const race2 = ownership2.raceModelLoad({
-      loadPromise: sharedLoad,
-      shouldDiscard: () => true,
-      registerAbort: (abort) => abort(new Error('Live2D boot aborted.')),
-    })
+    const race2 = ownership2.runLoad(() => sharedLoad, noDeadline, ownership2.destroyLateModel)
+    ownership2.dispose()
     await assert.rejects(race2)
     resolveShared?.(sharedModel)
     await Promise.resolve()
@@ -378,7 +361,7 @@ test('Live2DCanvas wires ownership coordinator and does not set React state in c
   assert.match(canvasSource, /createLive2DAsyncOwnershipCoordinator/)
   assert.match(canvasSource, /ownership\.dispose\(\)/)
   assert.match(canvasSource, /ownership\.createTrackedWait\(\)/)
-  assert.match(canvasSource, /ownership\.raceModelLoad/)
+  assert.match(canvasSource, /ownership\.runLoad/)
   assert.match(canvasSource, /ownership\.destroyOwnedRuntime/)
   assert.match(canvasSource, /ownership\.destroyLateModel/)
   assert.match(canvasSource, /ownership\.destroyApplication/)
@@ -388,9 +371,10 @@ test('Live2DCanvas wires ownership coordinator and does not set React state in c
     canvasSource,
     /return \(\) => \{[\s\S]*?clearPendingBootWork\(\)[\s\S]*?destroyOwnedRuntime\(true\)/,
   )
+  assert.match(canvasSource, /deferLive2DTeardown\(finalizeDestroy\)/)
   assert.match(
-    canvasSource,
-    /requestAnimationFrame\(\(\) => window\.requestAnimationFrame\(finalizeDestroy\)\)/,
+    await readFile(new URL('./live2d/rendering.ts', canvasPath), 'utf8'),
+    /requestAnimationFrame\(\(\) => \{\s*frame = window\.requestAnimationFrame\(/,
   )
   assert.doesNotMatch(
     canvasSource,
@@ -413,7 +397,7 @@ test('Live2DCanvas wires ownership coordinator and does not set React state in c
     /document\.addEventListener\('visibilitychange', handleVisibilityChange\)[\s\S]*?handleVisibilityChange\(\)/,
   )
   assert.match(canvasSource, /syncLive2DPlayback/)
-  assert.match(canvasSource, /autoUpdate: false/)
+  assert.match(canvasSource, /loadModelWithTextures/)
   assert.match(canvasSource, /attachLive2DModelTicker/)
   assert.match(canvasSource, /app\.ticker/)
   assert.match(canvasSource, /modelTickerCleanupRef\.current\?\.\(\)/)
@@ -437,7 +421,7 @@ test('Live2DCanvas wires ownership coordinator and does not set React state in c
   )
   assert.match(
     canvasSource,
-    /await fetch\(resolvedModelPath\)[\s\S]*?shouldAbortLive2DBoot\(isDisposed\(\)/,
+    /await fetch\(resolvedModelPath, \{ signal \}\)[\s\S]*?shouldAbortLive2DBoot\(isDisposed\(\)/,
   )
   assert.match(
     canvasSource,
@@ -447,6 +431,7 @@ test('Live2DCanvas wires ownership coordinator and does not set React state in c
 
 test('failed Live2D vendor scripts are removed so retry can create a fresh tag', async () => {
   const vendorSource = await readFile(vendorPath, 'utf8')
+  assert.match(vendorSource, /autoUpdate: false/)
 
   assert.match(vendorSource, /dataset\.failed === 'true'/)
   assert.match(vendorSource, /existingScript\.remove\(\)/)

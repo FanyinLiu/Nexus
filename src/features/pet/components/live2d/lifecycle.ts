@@ -66,14 +66,6 @@ export function shouldAbortLive2DBoot(disposed: boolean, hasContainer: boolean):
   return disposed || !hasContainer
 }
 
-/** Late model loads that finish after timeout/unmount must be destroyed, not kept. */
-export function shouldDestroyLateLive2DModel(options: {
-  disposed: boolean
-  timedOut: boolean
-}): boolean {
-  return options.disposed || options.timedOut
-}
-
 /**
  * Decide whether another model-load attempt may start.
  * Dispose always wins; attempts beyond max are rejected.
@@ -192,6 +184,8 @@ export function createIdempotentResourceDestroyer() {
   }
 }
 
+type ScheduleDeadline = (abort: () => void) => () => void
+
 export type Live2DAsyncOwnershipCoordinator = {
   readonly isDisposed: boolean
   dispose: (abortError?: Error) => void
@@ -199,12 +193,7 @@ export type Live2DAsyncOwnershipCoordinator = {
     promise: Promise<void>
     settle: () => void
   }
-  raceModelLoad: <T extends Live2DDestroyable>(options: {
-    loadPromise: Promise<T>
-    shouldDiscard: () => boolean
-    registerAbort?: (abort: (error: Error) => void) => void
-    discardedErrorMessage?: string
-  }) => Promise<T>
+  runLoad: <T>(start: (signal: AbortSignal) => Promise<T>, schedule: ScheduleDeadline, discard?: (value: T) => void) => Promise<T>
   destroyLateModel: (model: Live2DDestroyable | null | undefined) => boolean
   destroyApplication: (app: Live2DApplicationLike | null | undefined) => boolean
   destroyOwnedRuntime: (runtime: {
@@ -215,32 +204,17 @@ export type Live2DAsyncOwnershipCoordinator = {
 
 /**
  * Pure async-work / ownership coordinator for Live2D boot.
- * Canvas supplies schedule/cancel and Pixi objects; this module only tracks
- * settlement, abort, and idempotent destroy policy.
+ * Each request owns its deadline and shares the boot cancellation signal.
  */
 export function createLive2DAsyncOwnershipCoordinator(): Live2DAsyncOwnershipCoordinator {
-  let disposed = false
+  const lifetime = new AbortController()
   let ownedRuntimeDestroyed = false
   const pendingWaitSettles = new Set<() => void>()
-  const pendingLoadAbortRejecters = new Set<(error: Error) => void>()
   const destroyer = createIdempotentResourceDestroyer()
 
   function dispose(abortError = new Error('Live2D boot aborted.')): void {
-    disposed = true
-
-    // Snapshot before invoking settles: settle() deletes itself from the Set.
-    const waitSettles = [...pendingWaitSettles]
-    pendingWaitSettles.clear()
-    for (const settle of waitSettles) {
-      settle()
-    }
-
-    // Snapshot before invoking rejecters: each abort path deletes itself too.
-    const loadRejecters = [...pendingLoadAbortRejecters]
-    pendingLoadAbortRejecters.clear()
-    for (const rejectLoad of loadRejecters) {
-      rejectLoad(abortError)
-    }
+    lifetime.abort(abortError)
+    for (const settle of pendingWaitSettles) settle()
   }
 
   function createTrackedWait() {
@@ -262,50 +236,29 @@ export function createLive2DAsyncOwnershipCoordinator(): Live2DAsyncOwnershipCoo
     return { promise, settle }
   }
 
-  async function raceModelLoad<T extends Live2DDestroyable>(options: {
-    loadPromise: Promise<T>
-    shouldDiscard: () => boolean
-    registerAbort?: (abort: (error: Error) => void) => void
-    discardedErrorMessage?: string
-  }): Promise<T> {
-    const discardedErrorMessage = options.discardedErrorMessage
-      ?? 'Discarded a late Live2D model load.'
-    let raceSettled = false
-    let rejectLoad: ((error: Error) => void) | null = null
-
-    const abortPromise = new Promise<never>((_resolve, reject) => {
-      rejectLoad = (error: Error) => {
-        if (raceSettled) return
-        raceSettled = true
-        if (rejectLoad) {
-          pendingLoadAbortRejecters.delete(rejectLoad)
-        }
-        reject(error)
-      }
-      pendingLoadAbortRejecters.add(rejectLoad)
-      options.registerAbort?.(rejectLoad)
-    })
-
-    const guardedLoad = options.loadPromise.then((model) => {
-      if (options.shouldDiscard()) {
-        destroyLateModel(model)
-        throw new Error(discardedErrorMessage)
-      }
-      return model
-    })
-
-    // Promise.race already installs handlers on both sides, so a later rejection
-    // of the losing promise is not an unhandled rejection by itself. Keep an
-    // extra sink so discard/timeout cleanup errors cannot escape after settle.
-    void guardedLoad.catch(() => {})
-
+  async function runLoad<T>(
+    start: (signal: AbortSignal) => Promise<T>,
+    schedule: ScheduleDeadline,
+    discard?: (value: T) => void,
+  ): Promise<T> {
+    lifetime.signal.throwIfAborted()
+    const deadline = new AbortController()
+    const signal = AbortSignal.any([lifetime.signal, deadline.signal])
+    const cancel = schedule(() => deadline.abort(new Error('Live2D model load timed out.')))
     try {
-      return await Promise.race([guardedLoad, abortPromise])
+      // Settle even if a loader ignores cancellation. Late resources still
+      // belong to this boot and must never reach the next canvas.
+      return await new Promise<T>((resolve, reject) => {
+        signal.throwIfAborted()
+        signal.onabort = () => reject(signal.reason)
+        start(signal).then(value => {
+          if (signal.aborted) discard?.(value)
+          else resolve(value)
+        }).catch(reject)
+      })
     } finally {
-      raceSettled = true
-      if (rejectLoad) {
-        pendingLoadAbortRejecters.delete(rejectLoad)
-      }
+      signal.onabort = null
+      cancel()
     }
   }
 
@@ -339,11 +292,11 @@ export function createLive2DAsyncOwnershipCoordinator(): Live2DAsyncOwnershipCoo
 
   return {
     get isDisposed() {
-      return disposed
+      return lifetime.signal.aborted
     },
     dispose,
     createTrackedWait,
-    raceModelLoad,
+    runLoad,
     destroyLateModel,
     destroyApplication,
     destroyOwnedRuntime,

@@ -1,81 +1,31 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { usePrefersReducedMotion } from '../../hooks/usePrefersReducedMotion.ts'
 import type { WeatherCondition, TimeOfDayBand } from './weatherCondition.ts'
-import { getTimeOfDayBand } from './weatherCondition.ts'
 
 type WeatherAmbientProps = {
-  condition: WeatherCondition | null
+  condition: WeatherCondition
+  band: TimeOfDayBand
 }
 
-const REFRESH_INTERVAL_MS = 10 * 60 * 1000
-
-const RAIN_COUNT = {
+const PARTICLE_COUNT: Partial<Record<WeatherCondition, number>> = {
+  clear: 18,
+  partly_cloudy: 4,
   drizzle: 40,
   rain: 100,
   heavy_rain: 180,
   thunder: 120,
   storm: 200,
-} as const
-
-const SNOW_COUNT = {
   light_snow: 30,
   snow: 70,
   heavy_snow: 140,
-} as const
-
-const WIND_COUNT = {
   breeze: 14,
   gale: 45,
-} as const
+}
 
-export function WeatherAmbient({ condition }: WeatherAmbientProps) {
-  const [band, setBand] = useState<TimeOfDayBand>(() => getTimeOfDayBand())
+export function WeatherAmbient({ condition, band }: WeatherAmbientProps) {
   const prefersReducedMotion = usePrefersReducedMotion()
-
-  useEffect(() => {
-    const update = () => setBand(getTimeOfDayBand())
-    const intervalId = window.setInterval(update, REFRESH_INTERVAL_MS)
-    return () => window.clearInterval(intervalId)
-  }, [])
-
-  const rainDrops = useMemo(
-    () => makeIndexArray(
-      condition === 'drizzle' ? RAIN_COUNT.drizzle
-        : condition === 'heavy_rain' ? RAIN_COUNT.heavy_rain
-          : condition === 'thunder' ? RAIN_COUNT.thunder
-            : condition === 'storm' ? RAIN_COUNT.storm
-              : condition === 'rain' ? RAIN_COUNT.rain
-                : 0,
-    ),
-    [condition],
-  )
-  const snowFlakes = useMemo(
-    () => makeIndexArray(
-      condition === 'light_snow' ? SNOW_COUNT.light_snow
-        : condition === 'heavy_snow' ? SNOW_COUNT.heavy_snow
-          : condition === 'snow' ? SNOW_COUNT.snow
-            : 0,
-    ),
-    [condition],
-  )
-  const windStreaks = useMemo(
-    () => makeIndexArray(
-      condition === 'breeze' ? WIND_COUNT.breeze
-        : condition === 'gale' ? WIND_COUNT.gale
-          : 0,
-    ),
-    [condition],
-  )
-  const cloudBlobs = useMemo(
-    () => makeIndexArray(condition === 'partly_cloudy' ? 4 : 0),
-    [condition],
-  )
-  const dustMotes = useMemo(
-    () => makeIndexArray(condition === 'clear' ? 18 : 0),
-    [condition],
-  )
-
-  if (!condition) return null
+  const count = prefersReducedMotion ? 0 : PARTICLE_COUNT[condition] ?? 0
+  const particles = useMemo(() => makeIndexArray(count), [count])
 
   const rootClass = `weather-ambient weather-ambient--${condition} weather-ambient--${band}`
   const renderMotionLayers = !prefersReducedMotion
@@ -92,7 +42,7 @@ export function WeatherAmbient({ condition }: WeatherAmbientProps) {
 
       {condition === 'clear' && renderMotionLayers ? (
         <div className="weather-ambient__dust">
-          {dustMotes.map((i) => (
+          {particles.map((i) => (
             <span key={i} className="weather-ambient__dust-mote" style={makeDustStyle(i)} />
           ))}
         </div>
@@ -100,7 +50,7 @@ export function WeatherAmbient({ condition }: WeatherAmbientProps) {
 
       {condition === 'partly_cloudy' && renderMotionLayers ? (
         <div className="weather-ambient__clouds weather-ambient__clouds--upper">
-          {cloudBlobs.map((i) => (
+          {particles.map((i) => (
             <span key={i} className={`weather-ambient__cloud weather-ambient__cloud--${i + 1}`} />
           ))}
         </div>
@@ -121,7 +71,7 @@ export function WeatherAmbient({ condition }: WeatherAmbientProps) {
       {isRainy && renderMotionLayers ? (
         <>
           <div className="weather-ambient__rain">
-            {rainDrops.map((i) => (
+            {particles.map((i) => (
               <span key={i} className="weather-ambient__raindrop" style={makeRainStyle(i, condition)} />
             ))}
           </div>
@@ -134,7 +84,7 @@ export function WeatherAmbient({ condition }: WeatherAmbientProps) {
       {isSnowy && renderMotionLayers ? (
         <>
           <div className="weather-ambient__snow">
-            {snowFlakes.map((i) => (
+            {particles.map((i) => (
               <span key={i} className="weather-ambient__snowflake" style={makeSnowStyle(i, condition)} />
             ))}
           </div>
@@ -144,7 +94,7 @@ export function WeatherAmbient({ condition }: WeatherAmbientProps) {
 
       {isWindy && renderMotionLayers ? (
         <div className="weather-ambient__wind">
-          {windStreaks.map((i) => (
+          {particles.map((i) => (
             <span key={i} className="weather-ambient__wind-streak" style={makeWindStyle(i, condition)} />
           ))}
         </div>

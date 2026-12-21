@@ -1,4 +1,5 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Live2DCanvas } from '../pet/components/LazyLive2DCanvas.tsx'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { PetControlIcon } from '../../components/PetControlIcon.tsx'
 import { SundayLetterReader } from '../../components/SundayLetterReader.tsx'
 import { useLetters } from '../../hooks/useLetters.ts'
@@ -36,11 +37,6 @@ import {
 } from './state.ts'
 import './companion-v2.css'
 import './panel-v2.css'
-
-const Live2DCanvas = lazy(async () => {
-  const module = await import('../pet/components/Live2DCanvas')
-  return { default: module.Live2DCanvas }
-})
 
 export type CompanionPanelV2Props = {
   settings: AppSettings
@@ -301,10 +297,11 @@ export function CompanionPanelV2({
       inert={chatSheetOpen ? true : undefined}
     >
       <div className="nexus-panel-v2__live2d">
-        {settings.vtsEnabled ? (
+        {onboardingGuide ? null : settings.vtsEnabled ? (
           <span className="nexus-v2-sr-only">VTube Studio</span>
-        ) : <Suspense fallback={null}>
+        ) : (
           <Live2DCanvas
+            collapsed={panelCollapsed}
             modelDefinition={motionSafeModel}
             mood={pet.mood}
             touchZone={pet.petTapActive ? pet.petTouchZone : null}
@@ -319,7 +316,7 @@ export function CompanionPanelV2({
             placement="pet-stage"
             paused={panelCollapsed || hasModalOverlay}
           />
-        </Suspense>}
+        )}
       </div>
       {!chatSheetOpen && latestCaption ? (
         chat.error ? (

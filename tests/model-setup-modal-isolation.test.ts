@@ -36,7 +36,7 @@ test('App owns ModelSetupOverlay in the panel route only so Mao stays visible', 
   assert.doesNotMatch(petBranch, /<ModelSetupOverlay\b/)
   assert.doesNotMatch(petBranch, /modelSetupOverlayOpen/)
 
-  const panelCall = sliceFrom(app, '<PanelView', '\n      />')
+  const panelCall = sliceFrom(app, '<PanelView', '/>')
   assert.match(panelCall, /modelSetupOverlayOpen=\{modelSetupOverlayActive\}/)
 
   const v2Call = sliceFrom(panel, '<CompanionPanelV2', '\n      />')

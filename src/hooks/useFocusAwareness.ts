@@ -1,3 +1,4 @@
+import { usePollingScheduler } from './usePollingScheduler.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   classifyFocusState,
@@ -22,23 +23,20 @@ export function useFocusAwareness({ settingsRef, enabled }: UseFocusAwarenessOpt
   // cannot overwrite that return. The sample is only applied if it is still current.
   const idleSampleGenRef = useRef(0)
 
-  // Poll system idle time — re-runs when enabled changes
-  useEffect(() => {
-    if (!enabled) return
-
-    let cancelled = false
-
-    async function poll() {
-      if (cancelled) return
+  usePollingScheduler({
+    enabled,
+    intervalMs: POLL_INTERVAL_MS,
+    live: settingsRef,
+    tick: async (settings, isStopped) => {
       const sampleGen = idleSampleGenRef.current
       try {
         const seconds = await window.desktopPet?.getSystemIdleTime?.() ?? 0
-        if (cancelled || sampleGen !== idleSampleGenRef.current) return
+        if (isStopped() || sampleGen !== idleSampleGenRef.current) return
 
         idleSecondsRef.current = seconds
         setIdleSeconds(seconds)
 
-        const threshold = settingsRef.current.autonomyIdleThresholdSeconds
+        const threshold = settings.current.autonomyIdleThresholdSeconds
         const next = classifyFocusState(seconds, {
           idleSeconds: threshold,
           awaySeconds: threshold * 6, // away = 6x idle threshold
@@ -52,16 +50,8 @@ export function useFocusAwareness({ settingsRef, enabled }: UseFocusAwarenessOpt
       } catch {
         // getSystemIdleTime not available (non-Electron environment)
       }
-    }
-
-    void poll()
-    const intervalId = window.setInterval(() => void poll(), POLL_INTERVAL_MS)
-
-    return () => {
-      cancelled = true
-      window.clearInterval(intervalId)
-    }
-  }, [enabled, settingsRef])
+    },
+  })
 
   // Subscribe to power events (lock/unlock/suspend/resume)
   useEffect(() => {

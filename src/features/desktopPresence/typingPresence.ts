@@ -84,34 +84,9 @@ export function typingIntensityFromRate(keysPerSecond: number): number {
   return clamp(keysPerSecond / 8, 0, 1)
 }
 
-export type TypingPresenceOffset = {
-  bodyAngleX: number
-  angleZ: number
-  mouthOpen: number
-  gazeYBias: number
-  breath: number
-}
-
-/**
- * A still "settled" pose while desktop typing quiet is active.
- *
- * The old reaction pulsed the body, head and mouth with the typing rate. That
- * is intentionally gone: quiet means no wiggle, no mouth movement and no
- * motion start. What remains is a tiny, constant gaze-down bias so the model
- * reads as attentive rather than frozen. Zero intensity returns the idle rig.
- */
-export function typingPresenceOffset(intensity: number): TypingPresenceOffset {
-  const level = clamp(intensity, 0, 1)
-  if (level <= 0) {
-    return { bodyAngleX: 0, angleZ: 0, mouthOpen: 0, gazeYBias: 0, breath: 0 }
-  }
-  return {
-    bodyAngleX: 0,
-    angleZ: 0,
-    mouthOpen: 0,
-    gazeYBias: 0.06 + level * 0.05,
-    breath: 0,
-  }
+/** Quiet typing lowers only the gaze, without pulsing the head or mouth. */
+export function typingGazeBias(intensity: number): number {
+  return intensity > 0 ? 0.06 + clamp(intensity, 0, 1) * 0.05 : 0
 }
 
 /**

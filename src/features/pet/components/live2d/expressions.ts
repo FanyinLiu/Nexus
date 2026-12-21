@@ -104,6 +104,7 @@ export function resolveMotionGroup(
   modelDefinition: PetModelDefinition,
   expressionSlot: PetExpressionSlot,
 ) {
+  if (modelDefinition.motionGroups.touchOnly && (expressionSlot === 'speaking' || expressionSlot === 'listening')) return
   switch (expressionSlot) {
     case 'speaking':
       return modelDefinition.motionGroups.speakingStart ?? modelDefinition.motionGroups.interaction
@@ -123,6 +124,21 @@ export function resolveMotionGroup(
 export function resolveGestureGroup(
   modelDefinition: PetModelDefinition,
   gestureName: string,
-): string | undefined {
-  return modelDefinition.motionGroups.gestures?.[gestureName.toLowerCase()]
+) {
+  const gestures = modelDefinition.motionGroups.gestures
+  const key = gestureName.toLowerCase()
+  return gestures && Object.hasOwn(gestures, key) ? gestures[key] : undefined
+}
+
+/** Only replace generic clips when the rig can express the requested gesture. */
+export function resolveHeadGesture(model: PetModelDefinition, name?: string) {
+  if (!name) return
+  const group = resolveGestureGroup(model, name)
+  if (typeof group !== 'string' || (group !== model.motionGroups.interaction && group !== model.motionGroups.idle)) return
+  switch (name.toLowerCase()) {
+    case 'point': return group === model.motionGroups.idle && model.rigParams?.angleX ? 'point' : undefined
+    case 'nod': return model.rigParams?.angleY ? 'nod' : undefined
+    case 'shake': return model.rigParams?.angleX ? 'shake' : undefined
+    case 'tilt': return model.rigParams?.angleZ ? 'tilt' : undefined
+  }
 }

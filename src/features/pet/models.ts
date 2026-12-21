@@ -64,7 +64,8 @@ export interface PetModelDefinition {
     // are Live2D motion group names declared on the model. Only names in
     // PUBLIC_GESTURE_NAMES are exposed to LLMs; per-model coverage may
     // vary — unknown names are silent no-ops at apply time.
-    gestures?: Record<string, string>
+    gestures?: Record<string, string | { group: string, index: number }>
+    touchOnly?: boolean
   }
   expressionMap: Partial<Record<PetExpressionSlot, string>>
   mouthParams?: {
@@ -74,12 +75,14 @@ export interface PetModelDefinition {
     smile?: string
     down?: string
   }
+  pointArms?: Record<'left' | 'right', [parameter: string, target: number][]>
   rigParams?: {
     angleX?: string
     angleY?: string
     angleZ?: string
     bodyAngleX?: string
     bodyAngleY?: string
+    bodyAngleZ?: string
     eyeBallX?: string
     eyeBallY?: string
     eyeBallForm?: string
@@ -237,6 +240,25 @@ export const DEFAULT_PET_MODEL_ID = 'mao'
 // lives in motionGroups.gestures; unknown names fall through to no-op.
 export const PUBLIC_GESTURE_NAMES = ['wave', 'nod', 'shake', 'tilt', 'point'] as const
 
+// Clip indices follow each bundled model3.json. A generic group can
+// include unrelated special effects, so explicit requests select one clip.
+function builtInMotions(waveGroup: 'Idle' | 'TapBody', wave: number, point?: number): PetModelDefinition['motionGroups'] {
+  return {
+    idle: 'Idle',
+    interaction: 'TapBody',
+    listeningStart: 'TapBody',
+    speakingStart: 'TapBody',
+    hit: 'TapBody',
+    gestures: {
+      wave: { group: waveGroup, index: wave },
+      point: point === undefined ? 'Idle' : { group: 'TapBody', index: point },
+      nod: 'TapBody',
+      shake: 'TapBody',
+      tilt: 'Idle',
+    },
+  }
+}
+
 export const PET_MODEL_PRESETS: PetModelDefinition[] = [
   {
     id: 'mao',
@@ -244,23 +266,11 @@ export const PET_MODEL_PRESETS: PetModelDefinition[] = [
     description: 'pet.model.mao.description' satisfies TranslationKey,
     modelPath: './live2d/mao/Mao.model3.json',
     fallbackImagePath: '',
-    motionGroups: {
-      idle: 'Idle',
-      interaction: 'TapBody',
-      listeningStart: 'TapBody',
-      speakingStart: 'TapBody',
-      hit: 'TapBody',
-      // Mao ships only Idle + TapBody, so every gesture fires TapBody —
-      // the expression overlay plus breath/rig animation carries the
-      // distinction between e.g. wave vs nod. Imported models with richer
-      // motion libraries can point each gesture at a dedicated group.
-      gestures: {
-        wave: 'TapBody',
-        nod: 'TapBody',
-        shake: 'TapBody',
-        tilt: 'Idle',
-        point: 'TapBody',
-      },
+    motionGroups: builtInMotions('TapBody', 2),
+    // Screen sides. Angle the wand inward to keep its tip on the canvas.
+    pointArms: {
+      left: [['ParamArmRA01', 24], ['ParamArmRA02', 10], ['ParamArmRA03', 23]],
+      right: [['ParamArmLA01', 30], ['ParamArmLA02', 10]],
     },
     expressionMap: {
       idle: 'exp_01',
@@ -289,6 +299,7 @@ export const PET_MODEL_PRESETS: PetModelDefinition[] = [
       angleZ: 'ParamAngleZ',
       bodyAngleX: 'ParamBodyAngleX',
       bodyAngleY: 'ParamBodyAngleY',
+      bodyAngleZ: 'ParamBodyAngleZ',
       eyeBallX: 'ParamEyeBallX',
       eyeBallY: 'ParamEyeBallY',
       eyeBallForm: 'ParamEyeBallForm',
@@ -341,24 +352,12 @@ export const PET_MODEL_PRESETS: PetModelDefinition[] = [
   },
   {
     id: 'haru',
+    rigParams: { bodyAngleZ: 'ParamBodyAngleZ' },
     label: 'pet.model.haru.label' satisfies TranslationKey,
     description: 'pet.model.haru.description' satisfies TranslationKey,
     modelPath: './live2d/haru/Haru.model3.json',
     fallbackImagePath: '',
-    motionGroups: {
-      idle: 'Idle',
-      interaction: 'TapBody',
-      listeningStart: 'TapBody',
-      speakingStart: 'TapBody',
-      hit: 'TapBody',
-      gestures: {
-        wave: 'TapBody',
-        nod: 'TapBody',
-        shake: 'TapBody',
-        tilt: 'Idle',
-        point: 'TapBody',
-      },
-    },
+    motionGroups: builtInMotions('TapBody', 1, 2),
     expressionMap: {
       idle: 'F01',
       listening: 'F02',
@@ -390,24 +389,12 @@ export const PET_MODEL_PRESETS: PetModelDefinition[] = [
   },
   {
     id: 'hiyori',
+    rigParams: { bodyAngleZ: 'ParamBodyAngleZ' },
     label: 'pet.model.hiyori.label' satisfies TranslationKey,
     description: 'pet.model.hiyori.description' satisfies TranslationKey,
     modelPath: './live2d/hiyori/Hiyori.model3.json',
     fallbackImagePath: '',
-    motionGroups: {
-      idle: 'Idle',
-      interaction: 'TapBody',
-      listeningStart: 'TapBody',
-      speakingStart: 'TapBody',
-      hit: 'TapBody',
-      gestures: {
-        wave: 'TapBody',
-        nod: 'TapBody',
-        shake: 'TapBody',
-        tilt: 'Idle',
-        point: 'TapBody',
-      },
-    },
+    motionGroups: builtInMotions('Idle', 6),
     expressionMap: {},
     mouthParams: {
       open: 'ParamMouthOpenY',
@@ -538,6 +525,7 @@ export function buildRuntimePetModelDefinition(
       hit: modelDefinition.motionGroups.hit ?? modelDefinition.motionGroups.interaction
         ?? pickMotionGroup(motions, ['TapBody', 'Tap', 'Touch']),
       gestures: modelDefinition.motionGroups.gestures,
+      touchOnly: modelDefinition.motionGroups.touchOnly,
     },
     expressionMap: {
       // Preserve authored slots that have no positional default — surprised /

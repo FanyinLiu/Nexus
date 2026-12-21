@@ -1,6 +1,5 @@
+import { Live2DCanvas } from '../../features/pet/components/LazyLive2DCanvas.tsx'
 import {
-  Suspense,
-  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -12,17 +11,8 @@ import { pickHoverReaction } from '../appSupport.ts'
 import { MusicPopupCard } from '../../components/MusicPopupCard.tsx'
 import { PetControlIcon } from '../../components/PetControlIcon.tsx'
 import { PetThoughtBubble } from '../../components/PetThoughtBubble.tsx'
-import {
-  classifyWeatherCondition,
-  getTimeOfDayBand,
-  getTimeOfDayBlend,
-  PET_TIME_PREVIEW_BANDS,
-  SceneBackdrop,
-  SunlightTint,
-  WeatherAmbient,
-} from '../../features/panelScene'
+import { useSceneEnvironment } from '../../features/panelScene'
 import { LegacyPetDialogLayer } from './LegacyPetDialogLayer.tsx'
-import { useAmbientWeather } from '../../hooks/useAmbientWeather.ts'
 import { useSpeechLevelSnapshot } from '../../hooks/voice/speechLevelPublishing.ts'
 import { clamp } from '../../lib'
 import { mapRelativeCursorToGaze } from '../../../shared/gazeFollow.js'
@@ -32,11 +22,6 @@ import { useVTSBridge } from '../../features/pet/vts/useVTSBridge.ts'
 import { resolveCompanionActivityState } from '../../features/pet/activityState.ts'
 import { resolveExpressionSlot } from '../../features/pet/components/live2d/expressions.ts'
 import type { UseAppControllerResult } from '../controllers/useAppController.ts'
-
-const Live2DCanvas = lazy(async () => {
-  const module = await import('../../features/pet/components/Live2DCanvas')
-  return { default: module.Live2DCanvas }
-})
 
 type LegacyPetViewProps = Omit<UseAppControllerResult['petView'], 'registerInboxOverlayOpen'> & {
   modalOpen: boolean
@@ -123,21 +108,7 @@ export function LegacyPetView({
     voice.voiceState, pet.gazeTarget, pet.petPerformanceCue,
     vtsBridge,
   ])
-  const ambientWeather = useAmbientWeather(
-    settings.toolWeatherDefaultLocation,
-    settings.toolWeatherEnabled && settings.ambientWeatherEnabled,
-    settings.uiLanguage,
-  )
-  const weatherCondition = useMemo(
-    () => {
-      if (settings.petWeatherPreview !== 'auto') return settings.petWeatherPreview
-      if (!ambientWeather) return null
-      return classifyWeatherCondition(ambientWeather.weatherCode, ambientWeather.windSpeedKmh)
-    },
-    [ambientWeather, settings.petWeatherPreview],
-  )
-  const [autoTimeBand, setAutoTimeBand] = useState(() => getTimeOfDayBand())
-  const [autoTimeBlend, setAutoTimeBlend] = useState(() => getTimeOfDayBlend())
+  const { scene } = useSceneEnvironment(settings)
   const companionActivity = useMemo(() => resolveCompanionActivityState({
     mood: pet.mood,
     voiceState: voice.voiceState,
@@ -180,20 +151,6 @@ export function LegacyPetView({
     ? `${petStageStatusLabel} · ${notificationStatusText}`
     : petStageStatusLabel
 
-  useEffect(() => {
-    const update = () => {
-      setAutoTimeBand(getTimeOfDayBand())
-      setAutoTimeBlend(getTimeOfDayBlend())
-    }
-    // 1-minute cadence so the 2-hour blend windows render smoothly
-    // instead of stair-stepping every 5 minutes.
-    const intervalId = window.setInterval(update, 60 * 1000)
-    return () => window.clearInterval(intervalId)
-  }, [])
-  const timeBand = settings.petTimePreview !== 'auto'
-    ? PET_TIME_PREVIEW_BANDS[settings.petTimePreview]
-    : autoTimeBand
-  const timeBlend = settings.petTimePreview !== 'auto' ? undefined : autoTimeBlend
   const voiceActionLabel = voice.continuousVoiceActive
     ? ti('panel.voice.stop_continuous')
     : voice.voiceState === 'speaking'
@@ -433,10 +390,7 @@ export function LegacyPetView({
               data-companion-motion={companionActivity.motionToken}
             >
               <div className="pet-window__stage-backdrop" aria-hidden="true" />
-              <SunlightTint timePreview={settings.petTimePreview}>
-                <SceneBackdrop location={settings.petSceneLocation} timeBand={timeBand} timeBlend={timeBlend} />
-                <WeatherAmbient condition={weatherCondition} />
-              </SunlightTint>
+              {scene}
 
               {/* stage-copy removed to avoid blocking Live2D character */}
 
@@ -621,23 +575,21 @@ export function LegacyPetView({
                     VTS: {vtsBridge.modelName || ti('pet.vts.connected')}
                   </div>
                 ) : (
-                  <Suspense fallback={null}>
-                    <Live2DCanvas
-                      modelDefinition={petModel}
-                      mood={pet.mood}
-                      touchZone={pet.petTapActive ? pet.petTouchZone : null}
-                      isListening={companionActivity.isListening}
-                      isSpeaking={companionActivity.isSpeaking}
-                      speechLevelSource={voice.speechLevelSource}
-                      gazeTarget={pet.gazeTarget}
-                      typingActivity={pet.typingActivity}
-                      mouseNearGlance={pet.mouseNearGlance}
-                      onModelBoundsChange={pet.setModelBounds}
-                      performanceCue={pet.petPerformanceCue}
-                      placement="pet-stage"
-                      paused={modalOpen}
-                    />
-                  </Suspense>
+                  <Live2DCanvas
+                    modelDefinition={petModel}
+                    mood={pet.mood}
+                    touchZone={pet.petTapActive ? pet.petTouchZone : null}
+                    isListening={companionActivity.isListening}
+                    isSpeaking={companionActivity.isSpeaking}
+                    speechLevelSource={voice.speechLevelSource}
+                    gazeTarget={pet.gazeTarget}
+                    typingActivity={pet.typingActivity}
+                    mouseNearGlance={pet.mouseNearGlance}
+                    onModelBoundsChange={pet.setModelBounds}
+                    performanceCue={pet.petPerformanceCue}
+                    placement="pet-stage"
+                    paused={modalOpen}
+                  />
                 )}
               </div>
             </div>

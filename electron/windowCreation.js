@@ -189,6 +189,16 @@ const openExternalUrlFromWindow = createExternalWindowOpenHandler({
   reportOpenFailed: reportExternalOpenFailure,
 })
 
+// Chromium may report a visible document even after BrowserWindow.hide().
+function trackCanvasVisibility(win) {
+  const publish = () => {
+    if (!win.isDestroyed()) win.webContents.send('window:canvas-visible', win.isVisible())
+  }
+  win.on('show', publish)
+  win.on('hide', publish)
+  win.webContents.on('dom-ready', publish)
+}
+
 function attachNavigationGuards(win, label, view) {
   const viewKind = view === 'panel' ? 'panel' : 'pet'
   const contents = win.webContents
@@ -421,6 +431,7 @@ export function createMainWindow({ showOnReady = true } = {}) {
     checkReminderPanelWakeNow()
   })
 
+  trackCanvasVisibility(win)
   win.webContents.on('did-finish-load', loadRetry.handleDidFinishLoad)
 
   win.webContents.on('did-fail-load', loadRetry.handleDidFailLoad)
@@ -483,6 +494,20 @@ export function createMainWindow({ showOnReady = true } = {}) {
   _setMainWindow(win)
   trackWindow(win, 'pet')
   return win
+}
+
+export function restorePetAfterPanel() {
+  if (app.isQuitting) return
+  if (settingsReturnFocus.isPending()) {
+    _setPetHiddenForPanel(false)
+    settingsReturnFocus.consume()
+    return
+  }
+  const pet = getMainWindow()
+  if (pet && !pet.isDestroyed() && getPetHiddenForPanel()) {
+    _setPetHiddenForPanel(false)
+    pet.showInactive()
+  }
 }
 
 export function createPanelWindow() {
@@ -581,25 +606,22 @@ export function createPanelWindowWithOptions(options = {}) {
     releaseDock()
   }
 
+  // A rapid reopen on macOS can emit focus without another show event.
+  const hidePetForPanel = () => {
+    const pet = getMainWindow()
+    if (!pet || pet.isDestroyed() || !pet.isVisible() || !win.isVisible()) return
+    _setPetHiddenForPanel(true)
+    pet.hide()
+  }
   win.on('show', () => {
     cancelFirstUsePanelRetirement()
     holdDock()
-    if (getMainWindow() && !getMainWindow().isDestroyed() && getMainWindow().isVisible()) {
-      _setPetHiddenForPanel(true)
-      getMainWindow().hide()
-    }
+    hidePetForPanel()
   })
   win.on('hide', () => {
+    if (win.isVisible()) return
     releaseDockForPanel()
-    if (settingsReturnFocus.isPending()) {
-      _setPetHiddenForPanel(false)
-      settingsReturnFocus.consume()
-      return
-    }
-    if (getMainWindow() && !getMainWindow().isDestroyed() && getPetHiddenForPanel()) {
-      _setPetHiddenForPanel(false)
-      getMainWindow().showInactive()
-    }
+    restorePetAfterPanel()
   })
 
   win.on('close', (event) => {
@@ -618,22 +640,14 @@ export function createPanelWindowWithOptions(options = {}) {
       _setPanelBlurTimer(null)
     }
     releaseDockForPanel()
-    if (!app.isQuitting) {
-      if (settingsReturnFocus.isPending()) {
-        _setPetHiddenForPanel(false)
-        settingsReturnFocus.consume()
-      } else if (getMainWindow() && !getMainWindow().isDestroyed() && getPetHiddenForPanel()) {
-        _setPetHiddenForPanel(false)
-        getMainWindow().showInactive()
-      }
-    }
+    restorePetAfterPanel()
     _setPanelWindow(null)
   })
 
   win.on('blur', () => {
-    if (!win.webContents.isDevToolsOpened()) {
+    if (win.isVisible() && !win.webContents.isDevToolsOpened()) {
       _setPanelBlurTimer(setTimeout(() => {
-        if (!win.isDestroyed() && !win.isFocused()) {
+        if (!win.isDestroyed() && win.isVisible() && !win.isFocused()) {
           win.hide()
         }
       }, 180))
@@ -641,6 +655,7 @@ export function createPanelWindowWithOptions(options = {}) {
   })
 
   win.on('focus', () => {
+    hidePetForPanel()
     cancelFirstUsePanelRetirement()
     if (getPanelBlurTimer()) {
       clearTimeout(getPanelBlurTimer())
@@ -658,6 +673,7 @@ export function createPanelWindowWithOptions(options = {}) {
 
   win.webContents.on('did-fail-load', loadRetry.handleDidFailLoad)
 
+  trackCanvasVisibility(win)
   win.webContents.on('did-finish-load', loadRetry.handleDidFinishLoad)
 
   win.loadURL(getRendererEntry('panel'))

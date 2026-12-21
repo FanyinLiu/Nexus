@@ -129,15 +129,10 @@ test('settings IPC derives Pet origin and closes through the main-process return
 
   const panelManager = creation.slice(creation.indexOf('export function createPanelWindow'))
   const hideHandler = sliceBetween(panelManager, "win.on('hide', () => {", "win.on('close', (event) => {")
-  const hidePendingStart = hideHandler.indexOf('if (settingsReturnFocus.isPending())')
-  assert.ok(hidePendingStart >= 0, 'hide handler should consume the production coordinator')
-  // After extraction, live window reads go through injected getters.
-  assert.doesNotMatch(hideHandler.slice(0, hidePendingStart), /if \(getMainWindow\(\) && !getMainWindow\(\)\.isDestroyed\(\)/)
-  assert.match(hideHandler.slice(hidePendingStart), /settingsReturnFocus\.consume\(\)/)
-  assert.match(
-    hideHandler,
-    /if \(getMainWindow\(\) && !getMainWindow\(\)\.isDestroyed\(\) && getPetHiddenForPanel\(\)\) \{[\s\S]*getMainWindow\(\)\.showInactive\(\)/,
-  )
+  const restore = sliceBetween(creation, 'export function restorePetAfterPanel', 'export function createPanelWindow')
+  assert.match(hideHandler, /restorePetAfterPanel\(\)/)
+  assert.match(restore, /if \(settingsReturnFocus\.isPending\(\)\)[\s\S]*settingsReturnFocus\.consume\(\)\s*return/)
+  assert.match(restore, /if \(pet && !pet\.isDestroyed\(\) && getPetHiddenForPanel\(\)\) \{\s*_setPetHiddenForPanel\(false\)\s*pet\.showInactive\(\)/)
 
   const focusReturnStart = manager.indexOf('const settingsReturnFocus = createSettingsReturnFocusCoordinator(() => {')
   const focusReturnEnd = manager.indexOf('\n})', focusReturnStart)
@@ -150,14 +145,7 @@ test('settings IPC derives Pet origin and closes through the main-process return
   assert.equal(focusReturn.match(/mainWindow\.webContents\.send\('settings:return-focus'\)/g)?.length, 1)
 
   const closedHandler = sliceBetween(panelManager, "win.on('closed', () => {", "win.on('blur', () => {")
-  const closedPendingStart = closedHandler.indexOf('if (settingsReturnFocus.isPending())')
-  assert.ok(closedPendingStart >= 0, 'closed handler should consume the production coordinator')
-  assert.doesNotMatch(closedHandler.slice(0, closedPendingStart), /mainWindow && !mainWindow\.isDestroyed\(\)/)
-  assert.match(closedHandler.slice(closedPendingStart), /settingsReturnFocus\.consume\(\)/)
-  assert.match(
-    closedHandler,
-    /else if \(getMainWindow\(\) && !getMainWindow\(\)\.isDestroyed\(\) && getPetHiddenForPanel\(\)\) \{[\s\S]*getMainWindow\(\)\.showInactive\(\)/,
-  )
+  assert.match(closedHandler, /restorePetAfterPanel\(\)/)
 
   const closePanel = sliceBetween(manager, 'export function closePanelWindow', 'export function showPetContextMenu')
   assert.match(closePanel, /settingsReturnFocus\.cancel\(\)/)

@@ -275,6 +275,8 @@ export function resolveMouseNearReaction(input: {
   return { glance: true, direction }
 }
 
+const NO_GLANCE = Object.freeze({ gazeX: 0, gazeY: 0, angleZ: 0, bodyAngleX: 0 })
+
 /**
  * Small eye + head nudge toward the cursor side. The sine envelope starts and
  * ends at zero and peaks in the middle, so the glance settles back without a
@@ -285,14 +287,13 @@ export function mouseNearGlanceOffset(
   now: number,
   durationMs = MOUSE_NEAR_GLANCE_MS,
 ): MouseNearGlanceOffset {
-  const zero: MouseNearGlanceOffset = { gazeX: 0, gazeY: 0, angleZ: 0, bodyAngleX: 0 }
-  if (!glance || (glance.direction !== 'left' && glance.direction !== 'right')) return zero
-  if (!Number.isFinite(glance.startedAt) || !Number.isFinite(now)) return zero
+  if (!glance || (glance.direction !== 'left' && glance.direction !== 'right')) return NO_GLANCE
+  if (!Number.isFinite(glance.startedAt) || !Number.isFinite(now)) return NO_GLANCE
   const duration = Number.isFinite(durationMs) ? Math.max(1, durationMs) : MOUSE_NEAR_GLANCE_MS
   const elapsed = now - glance.startedAt
-  if (elapsed < 0 || elapsed >= duration) return zero
+  if (elapsed < 0 || elapsed >= duration) return NO_GLANCE
   const envelope = Math.sin((elapsed / duration) * Math.PI)
-  if (envelope <= 0) return zero
+  if (envelope <= 0) return NO_GLANCE
   const side = glance.direction === 'left' ? -1 : 1
   return {
     gazeX: side * 0.22 * envelope,

@@ -248,6 +248,7 @@ export function useAppOverlays({
   const firstUsePanelCandidate = view === 'panel' && onboardingPendingInitial
   const [onboardingPending, setOnboardingPending] = useState(onboardingPendingInitial)
   const [firstUseGuideHost] = useState(() => readInitialFirstUseGuide(view))
+  const [handingOffGuide, setHandingOffGuide] = useState(firstUseGuideHost === 'panel')
   const [onboardingOpen, setOnboardingOpen] = useState(firstUseGuideHost === 'local')
   const [openFirstUsePanel] = useState(() => createFirstUsePanelHandoff({
     openPanel: () => window.desktopPet!.openPanel('chat'),
@@ -256,13 +257,26 @@ export function useAppOverlays({
   useClearChatErrorOnVoiceCapture(setChatError)
 
   useEffect(() => {
-    if (firstUseGuideHost !== 'panel') return
+    if (!handingOffGuide) return
     let active = true
+    const finish = () => { if (active) setHandingOffGuide(false) }
+    // Ignore the initial hidden snapshot before the pet's first native show.
+    let shown = false
+    const unsubscribe = window.desktopPet?.subscribeCanvasVisibility?.(visible => {
+      if (visible) shown = true
+      else if (shown) finish()
+    })
+    const timeout = setTimeout(finish, 1500)
     void openFirstUsePanel().catch(() => {
       if (active) setChatError(t('ui_v2.error_recovery'))
+      finish()
     })
-    return () => { active = false }
-  }, [firstUseGuideHost, openFirstUsePanel, setChatError, t])
+    return () => {
+      active = false
+      clearTimeout(timeout)
+      unsubscribe?.()
+    }
+  }, [handingOffGuide, openFirstUsePanel, setChatError, t])
 
   useFirstUsePanelRetirement({
     enabled: firstUsePanelCandidate,
@@ -675,6 +689,7 @@ export function useAppOverlays({
   }
 
   return {
+    handingOffGuide,
     overlays: {
       onboardingGuideProps,
       openOnboardingGuide,

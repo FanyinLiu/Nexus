@@ -1,2 +1,2 @@
-export * from './PanelView.tsx'
-export * from './PetView.tsx'
+export { PanelView } from './PanelView.tsx'
+export { ModelSetupOverlay } from '../../features/setup/components/ModelSetupOverlay.tsx'

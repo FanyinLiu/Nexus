@@ -1,3 +1,4 @@
+import { stripHiddenReasoning } from '../../lib/reasoningFilter.ts'
 import type {
   PetExpressionSlot,
   PetPerformanceAccent,
@@ -17,13 +18,6 @@ type ParsedAssistantPerformance = {
   spokenContent: string
   displayContent: string
   stageDirections: string[]
-}
-
-type ExtractedStageDirection = {
-  plan: PetPerformancePlan | null
-  stageDirection: string
-  start: number
-  end: number
 }
 
 type ExtractedPresentationSections = {
@@ -480,13 +474,6 @@ function normalizeDisplayContent(content: string) {
     .trim()
 }
 
-function stripHiddenReasoning(content: string) {
-  return content
-    .replace(/<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/giu, '')
-    .replace(/<thinking\b[^>]*>[\s\S]*?(?:<\/thinking>|$)/giu, '')
-    .trim()
-}
-
 function extractLabeledSections(content: string, patterns: RegExp[]) {
   const sections: string[] = []
   let remainingContent = content
@@ -510,6 +497,8 @@ function extractLabeledSections(content: string, patterns: RegExp[]) {
 }
 
 function extractPresentationSections(content: string): ExtractedPresentationSections {
+  // Stage extraction already normalized both strings. All section labels require a colon.
+  if (!/[：:]/u.test(content)) return { displayContent: content, spokenContent: content }
   const bracketedDisplay = extractLabeledSections(content, BRACKETED_DISPLAY_SECTION_PATTERNS)
   const inlineDisplay = extractLabeledSections(bracketedDisplay.remainingContent, INLINE_DISPLAY_SECTION_PATTERNS)
   const bracketedSpoken = extractLabeledSections(inlineDisplay.remainingContent, BRACKETED_SPOKEN_SECTION_PATTERNS)
@@ -544,83 +533,47 @@ export function isKnownAsciiStageDirectionAlias(inner: string) {
   return ASCII_STAGE_DIRECTION_ALIAS_PATTERN.test(inner.trim())
 }
 
-type StageDirectionSplit = {
-  keptContent: string
-  strippedContent: string
-  cue: PetPerformancePlan | null
-  cues: PetPerformancePlan[]
-  stageDirections: string[]
-}
-
-// Detect short bracketed asides (（…）, 【…】, and recognised ASCII (...)) by
-// SHAPE, not by a hand-maintained exact phrase list — except colon brackets
-// (注：/语音播报：), which are structured content and left alone. Then split
-// two ways:
-//   • RECOGNISED asides (we have a face cue) are "just an expression": they drive
-//     her avatar and are stripped from BOTH display and speech, exactly like
-//     before. （眼睛亮了） brightens her face; it is not shown and not spoken.
-//   • UNRECOGNISED asides (no cue) are kept in the displayed reply so the bubble
-//     can style them as intentional script asides instead of letting them read
-//     like leaked text — but they are still stripped from speech.
-// Either way nothing leaks as raw text and nothing gets spoken, and a novel
-// full-width cue the model invents is handled by shape without anyone editing
-// a list.
-function extractStageDirections(content: string): StageDirectionSplit {
-  const matches: ExtractedStageDirection[] = []
-
-  STAGE_DIRECTION_GLOBAL_PATTERN.lastIndex = 0
-
-  for (const match of content.matchAll(STAGE_DIRECTION_GLOBAL_PATTERN)) {
-    const rawStageDirection = (match[1] ?? match[2] ?? match[3])?.trim()
-    const asciiParenthetical = match[3] !== undefined
-    const fullMatch = match[0]
-    const matchIndex = match.index ?? -1
-
-    if (!rawStageDirection || !fullMatch || matchIndex < 0 || isStructuredBracket(rawStageDirection)) {
-      continue
-    }
-
-    const plan = resolvePerformancePlan(rawStageDirection)
-    if (asciiParenthetical && (!isKnownAsciiStageDirectionAlias(rawStageDirection) || !plan)) {
-      continue
-    }
-
-    matches.push({
-      plan,
-      stageDirection: rawStageDirection,
-      start: matchIndex,
-      end: matchIndex + fullMatch.length,
-    })
-  }
-
-  return {
-    // Display keeps unrecognised asides (for styling), strips recognised ones.
-    keptContent: normalizeDisplayContent(removeMatches(content, matches.filter((match) => match.plan))),
-    // Speech reads no aside aloud — strip them all.
-    strippedContent: normalizeDisplayContent(removeMatches(content, matches)),
-    cue: matches.find((match) => match.plan)?.plan ?? null,
-    cues: matches
-      .map((match) => match.plan)
-      .filter((plan): plan is PetPerformancePlan => Boolean(plan))
-      .slice(0, MAX_PERFORMANCE_CUES),
-    stageDirections: matches.map((match) => match.stageDirection),
-  }
-}
-
-// Cut the given (ordered, non-overlapping) match ranges out of the content.
-function removeMatches(content: string, ranges: ExtractedStageDirection[]) {
+// Streaming bubbles and history imports need only the display text.
+// The final reply also collects cues and removes unrecognized full-width
+// asides from speech while keeping them visible. Labeled notes stay intact.
+function renderReplyText(raw: string, result?: ParsedAssistantPerformance) {
+  const content = stripHiddenReasoning(raw.trim()).trim()
+  let display = ''
+  let spoken = ''
   let cursor = 0
-  const segments: string[] = []
-  for (const range of ranges) {
-    if (range.start > cursor) {
-      segments.push(content.slice(cursor, range.start))
+  STAGE_DIRECTION_GLOBAL_PATTERN.lastIndex = 0
+  for (const match of content.matchAll(STAGE_DIRECTION_GLOBAL_PATTERN)) {
+    const inner = (match[1] ?? match[2] ?? match[3])?.trim()
+    if (!inner || isStructuredBracket(inner)) continue
+    const ascii = match[3] !== undefined
+    if (ascii && !isKnownAsciiStageDirectionAlias(inner)) continue
+    const plan = resolvePerformancePlan(inner)
+    if (!plan && (ascii || !result)) continue
+
+    const prefix = content.slice(cursor, match.index)
+    display += prefix
+    if (!plan) display += match[0]
+    if (result) {
+      spoken += prefix
+      result.stageDirections.push(inner)
+      if (plan && result.cues.length < MAX_PERFORMANCE_CUES) result.cues.push(plan)
     }
-    cursor = range.end
+    cursor = match.index + match[0].length
   }
-  if (cursor < content.length) {
-    segments.push(content.slice(cursor))
+
+  const tail = content.slice(cursor)
+  const kept = normalizeDisplayContent(display + tail)
+  const sections = extractPresentationSections(kept)
+  if (result) {
+    const stripped = spoken === display ? kept : normalizeDisplayContent(spoken + tail)
+    result.spokenContent = (kept === stripped ? sections : extractPresentationSections(stripped)).spokenContent
+    result.cue = result.cues[0] ?? null
   }
-  return segments.join('')
+  return sections.displayContent
+}
+
+export function assistantDisplayText(content: string) {
+  return renderReplyText(content)
 }
 
 export type DisplaySegment = { stage: boolean; text: string }
@@ -666,18 +619,11 @@ export function segmentStageDirections(content: string): DisplaySegment[] {
 }
 
 export function parseAssistantPerformanceContent(content: string): ParsedAssistantPerformance {
-  const trimmedContent = stripHiddenReasoning(content.trim())
-  const { keptContent, strippedContent, cue, cues, stageDirections } = extractStageDirections(trimmedContent)
-  const displaySections = extractPresentationSections(keptContent)
-  const spokenSections = extractPresentationSections(strippedContent)
-
-  return {
-    cue,
-    cues,
-    displayContent: displaySections.displayContent,
-    stageDirections,
-    spokenContent: spokenSections.spokenContent,
+  const result: ParsedAssistantPerformance = {
+    cue: null, cues: [], displayContent: '', stageDirections: [], spokenContent: '',
   }
+  result.displayContent = renderReplyText(content, result)
+  return result
 }
 
 // ── Inline performance tags ────────────────────────────────────────────────
@@ -760,6 +706,16 @@ export function stripPerformanceTags(content: string): string {
  * site decides whether the current model / tts adapter supports them.
  */
 export function extractPerformanceTags(content: string): ExtractedPerformanceTags {
+  return parseTags(content)
+}
+
+// Chat consumes animations in source order without retaining separate lists.
+export function extractReplyTags(content: string, enqueue: (cue: PetPerformancePlan) => void) {
+  const { content: text, ttsCues, recallCues, moodCues } = parseTags(stripHiddenReasoning(content), enqueue)
+  return { content: text, ttsCues, recallCues, moodCues }
+}
+
+function parseTags(content: string, enqueue?: (cue: PetPerformancePlan) => void): ExtractedPerformanceTags {
   if (!content) {
     return { content: '', exprCues: [], motionCues: [], ttsCues: [], recallCues: [], moodCues: [] }
   }
@@ -769,27 +725,28 @@ export function extractPerformanceTags(content: string): ExtractedPerformanceTag
   const recallCues: RecallCue[] = []
   const moodCues: MoodReadCue[] = []
   const cleaned = content.replace(PERFORMANCE_TAG_PATTERN, (_match, rawKind: string, rawValue: string) => {
-    const kind = String(rawKind ?? '').toLowerCase().trim()
-    // Note: only lower-case for kind. Memory ids preserve original case for
-    // `recall` since createId uses base36 which is case-sensitive.
-    const lowerValue = String(rawValue ?? '').toLowerCase().trim()
-    const rawTrimmed = String(rawValue ?? '').trim()
-    if (!rawTrimmed) return ''
+    // Both captures are nonempty tokens. Keep memory ids case-sensitive.
+    const kind = rawKind.toLowerCase()
+    const lowerValue = rawValue.toLowerCase()
     if (kind === 'expr') {
       const slot = lowerValue as PetExpressionSlot
       if (PUBLIC_EXPRESSION_SLOTS.has(slot)) {
-        exprCues.push({
+        const cue = {
           expressionSlot: slot,
           durationMs: EXPRESSION_OVERRIDE_DURATION_MS,
           stageDirection: `(expr:${slot})`,
-        })
+        }
+        if (enqueue) enqueue(cue)
+        else exprCues.push(cue)
       }
     } else if (kind === 'motion') {
-      motionCues.push({ gestureName: lowerValue, stageDirection: `(motion:${lowerValue})` })
+      const cue = { gestureName: lowerValue, stageDirection: `(motion:${lowerValue})` }
+      if (enqueue) enqueue({ ...cue, durationMs: 1600 })
+      else motionCues.push(cue)
     } else if (kind === 'tts') {
       ttsCues.push({ mode: lowerValue, stageDirection: `(tts:${lowerValue})` })
     } else if (kind === 'recall') {
-      recallCues.push({ memoryId: rawTrimmed, stageDirection: `(recall:${rawTrimmed})` })
+      recallCues.push({ memoryId: rawValue, stageDirection: `(recall:${rawValue})` })
     } else if (kind === 'mood') {
       // `sad-7` → word + intensity; bare `sad` → intensity 5.
       const dash = lowerValue.lastIndexOf('-')
@@ -872,40 +829,19 @@ export class PerformanceTagStreamFilter {
   }
 
   private drain(forceFlush: boolean): string {
-    this.buffer = this.buffer.replace(
-      PERFORMANCE_TAG_PATTERN,
-      (_match, rawKind: string, rawValue: string) => {
-        this.onTag?.(String(rawKind ?? '').trim(), String(rawValue ?? '').trim())
-        return ''
-      },
-    )
-
-    if (forceFlush) {
-      const out = this.buffer
-      this.buffer = ''
-      return out
+    const text = this.buffer.replace(PERFORMANCE_TAG_PATTERN, (_match, kind: string, value: string) => {
+      this.onTag?.(kind, value)
+      return ''
+    })
+    // Hold only a plausible unfinished tag. Bound lookahead so a literal
+    // opening bracket cannot stall the display or speech indefinitely.
+    const start = forceFlush ? -1 : text.lastIndexOf('[')
+    if (start >= 0 && text.length - start < 64 && isPerformanceTagPrefix(text.slice(start))) {
+      this.buffer = text.slice(start)
+      return text.slice(0, start)
     }
-
-    const lastOpenIdx = this.buffer.lastIndexOf('[')
-    if (lastOpenIdx === -1) {
-      const out = this.buffer
-      this.buffer = ''
-      return out
-    }
-
-    const suffix = this.buffer.slice(lastOpenIdx)
-    // A runaway suffix (no closing `]` after many chars) is almost certainly
-    // not a tag — flush it so the bubble doesn't appear stuck.
-    const MAX_SUFFIX_LOOKAHEAD = 64
-    if (suffix.length >= MAX_SUFFIX_LOOKAHEAD || !isPerformanceTagPrefix(suffix)) {
-      const out = this.buffer
-      this.buffer = ''
-      return out
-    }
-
-    const out = this.buffer.slice(0, lastOpenIdx)
-    this.buffer = suffix
-    return out
+    this.buffer = ''
+    return text
   }
 }
 

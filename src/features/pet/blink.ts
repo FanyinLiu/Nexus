@@ -1,14 +1,13 @@
 /**
  * Eyelid timeline for Live2D.
  * idle → closing → holding → opening. One sample is both eyes, in [0, 1].
- * Callers add `(open - 1)` so a pose that already shut one eye is kept.
+ * Scale each authored eyelid opening by this sample to preserve winks.
  */
 
-import { clamp } from '../../lib/common.ts'
-
-export const BLINK_CLOSE_MS = 88
-export const BLINK_HOLD_MS = 32
-export const BLINK_OPEN_MS = 136
+// Hold for at least one sample at 24 Hz while keeping the 256 ms cycle.
+export const BLINK_CLOSE_MS = 82
+export const BLINK_HOLD_MS = 44
+export const BLINK_OPEN_MS = 130
 export const BLINK_DOUBLE_GAP_MS = 96
 export const BLINK_DOUBLE_CHANCE = 0.17
 
@@ -23,7 +22,7 @@ export type BlinkLane = {
 
 export type StepBlinkOptions = {
   doubleChance?: number
-  random?: () => number
+  random?: (completedAt: number) => number
 }
 
 export function createBlinkLane(nowMs = 0, nextBlinkAt = 0): BlinkLane {
@@ -51,53 +50,43 @@ export function stepBlinkLane(
   scheduleNext: (nowMs: number) => number,
   options: StepBlinkOptions = {},
 ): number {
-  if (lane.phase === 'idle' && lane.nextBlinkAt > 0 && nowMs >= lane.nextBlinkAt) {
+  const start = lane.nextBlinkAt
+  if (start <= 0 || nowMs < start) return 1
+
+  // Absolute boundaries carry sub-frame time through every phase. A late
+  // frame can cross multiple boundaries without extending the blink.
+  const closedAt = start + BLINK_CLOSE_MS
+  const openingAt = closedAt + BLINK_HOLD_MS
+  const end = openingAt + BLINK_OPEN_MS
+  if (nowMs < closedAt) {
     lane.phase = 'closing'
-    lane.phaseStartedAt = nowMs
+    lane.phaseStartedAt = start
+    return 1 - easeLid((nowMs - start) / BLINK_CLOSE_MS)
   }
-
-  if (lane.phase === 'closing') {
-    const progress = clamp((nowMs - lane.phaseStartedAt) / BLINK_CLOSE_MS, 0, 1)
-    if (progress >= 1) {
-      lane.phase = 'holding'
-      lane.phaseStartedAt = nowMs
-    }
-    return 1 - progress
-  }
-
-  if (lane.phase === 'holding') {
-    if (nowMs - lane.phaseStartedAt >= BLINK_HOLD_MS) {
-      lane.phase = 'opening'
-      lane.phaseStartedAt = nowMs
-    }
+  if (nowMs < openingAt) {
+    lane.phase = 'holding'
+    lane.phaseStartedAt = closedAt
     return 0
   }
-
-  if (lane.phase === 'opening') {
-    const progress = clamp((nowMs - lane.phaseStartedAt) / BLINK_OPEN_MS, 0, 1)
-    if (progress >= 1) {
-      lane.phase = 'idle'
-      lane.phaseStartedAt = nowMs
-      const remaining = lane.chainRemaining ?? 0
-      if (remaining > 0) {
-        lane.chainRemaining = remaining - 1
-        lane.nextBlinkAt = nowMs + BLINK_DOUBLE_GAP_MS
-      } else {
-        const chance = options.doubleChance ?? 0
-        const roll = options.random ? options.random() : 1
-        if (chance > 0 && roll < chance) {
-          lane.chainRemaining = 1
-          lane.nextBlinkAt = nowMs + BLINK_DOUBLE_GAP_MS
-        } else {
-          lane.chainRemaining = 0
-          lane.nextBlinkAt = scheduleNext(nowMs)
-        }
-      }
-    }
-    return progress
+  if (nowMs < end) {
+    lane.phase = 'opening'
+    lane.phaseStartedAt = openingAt
+    return easeLid((nowMs - openingAt) / BLINK_OPEN_MS)
   }
 
+  lane.phase = 'idle'
+  lane.phaseStartedAt = end
+  // Only the first blink may queue a partner. Discard missed pairs after sleep.
+  const gapEnd = end + BLINK_DOUBLE_GAP_MS
+  const paired = !lane.chainRemaining && nowMs < gapEnd
+    && (options.random?.(end) ?? 1) < (options.doubleChance ?? 0)
+  lane.chainRemaining = paired ? 1 : 0
+  lane.nextBlinkAt = paired ? gapEnd : scheduleNext(nowMs < gapEnd ? end : nowMs)
   return 1
+}
+
+function easeLid(t: number) {
+  return t * t * (3 - 2 * t)
 }
 
 export type BlinkEyeOpenness = {
@@ -107,8 +96,7 @@ export type BlinkEyeOpenness = {
 
 /**
  * Advance the shared eyelid timeline once.
- * Both eyes get this sample on this frame. A wink stays a wink because the
- * sample is added to each eye, not written over the pose.
+ * Both eyes get the same factor on this frame.
  */
 export function stepBlinkEyes(
   lane: BlinkLane,

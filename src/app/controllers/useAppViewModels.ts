@@ -104,7 +104,7 @@ export function useAppViewModels({
     appendSystemMessage: chatWithAutonomy.appendSystemMessage,
   })
 
-  const { overlays } = useAppOverlays({
+  const { overlays, handingOffGuide } = useAppOverlays({
     view,
     settings,
     settingsRef,
@@ -139,7 +139,8 @@ export function useAppViewModels({
   const petView = useMemo(() => ({
     settings,
     petModel,
-    petModelSelectionResolved,
+    // Opening the first-use panel hides the pet before its rig is needed.
+    petModelSelectionResolved: petModelSelectionResolved && !handingOffGuide,
     pet,
     voice,
     chat: chatWithAutonomy,
@@ -167,6 +168,7 @@ export function useAppViewModels({
     settings,
     petModel,
     petModelSelectionResolved,
+    handingOffGuide,
     pet,
     voice,
     chatWithAutonomy,

@@ -40,7 +40,7 @@ let runtimeState = {
   updatedAt: new Date().toISOString(),
 }
 
-let runtimeClientHeartbeat = {
+const runtimeClientHeartbeat = {
   pet: 0,
   panel: 0,
 }
@@ -155,10 +155,14 @@ export function updateRuntimeState(partialState, originWebContentsId = null) {
  * @param {number | null} [originWebContentsId]
  */
 export function updateHeartbeat(view, originWebContentsId = null) {
-  runtimeClientHeartbeat = {
-    ...runtimeClientHeartbeat,
-    [view]: Date.now(),
-  }
+  const now = Date.now()
+  const previous = runtimeClientHeartbeat[view]
+  runtimeClientHeartbeat[view] = now
+  // The pet consumes panel liveness, never its last-seen timestamp. Publish
+  // first contact and recovery even after a visibility change or clock reset.
+  // Pet timestamps must still reach the panel for reminder handoff.
+  if (view === 'panel' && previous && now >= previous && now - previous <= RUNTIME_CLIENT_TTL_MS
+    && originWebContentsId === liveWindow(panelWindowRef)?.webContents.id) return
   syncRuntimeState(originWebContentsId)
   // A pet beat can restore liveness before the monitor's next poll; push the
   // online transition right away so the panel stops scheduling.

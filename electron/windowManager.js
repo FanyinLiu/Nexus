@@ -55,6 +55,7 @@ export {
 } from './windowRuntimeState.js'
 import {
   configureWindowCreation,
+  restorePetAfterPanel,
   createMainWindow,
   createPanelWindow,
   createPanelWindowWithOptions,
@@ -353,6 +354,8 @@ export function closePanelWindow() {
   settingsReturnFocus.cancel()
   cancelPendingFirstUsePanelRetirement(firstUsePanelRetirement)
   panelWindow?.hide()
+  // macOS can defer the hide event well past the native visibility change.
+  if (panelWindow && !panelWindow.isDestroyed() && !panelWindow.isVisible()) restorePetAfterPanel()
 }
 
 /** Start a two-phase retirement request for the hidden first-use panel. */

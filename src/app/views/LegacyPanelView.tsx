@@ -1,6 +1,5 @@
+import { Live2DCanvas } from '../../features/pet/components/LazyLive2DCanvas.tsx'
 import {
-  Suspense,
-  lazy,
   useEffect,
   useMemo,
   useRef,
@@ -55,18 +54,9 @@ import {
   formatCompanionElapsedBucket,
   type CompanionElapsedBucket,
 } from '../../features/context/companionTimeLanguage.ts'
-import {
-  classifyWeatherCondition,
-  getTimeOfDayBand,
-  getTimeOfDayBlend,
-  PET_TIME_PREVIEW_BANDS,
-  SceneBackdrop,
-  SunlightTint,
-  WeatherAmbient,
-} from '../../features/panelScene'
+import { useSceneEnvironment } from '../../features/panelScene'
 import { CrisisHotlinePanel, useCrisisPanelState } from '../../features/safety'
 import type { CrisisSignal } from '../../features/safety'
-import { useAmbientWeather } from '../../hooks/useAmbientWeather.ts'
 import { shorten } from '../../lib'
 import { modelSupportsVision } from '../../lib/modelCapabilities.ts'
 import { buildNotificationReplyDraftText } from '../../lib/privacy/notificationPrivacy.ts'
@@ -74,11 +64,6 @@ import { pickTranslatedUiText } from '../../lib/uiLanguage.ts'
 import { PetControlIcon } from '../../components/PetControlIcon.tsx'
 import type { UseAppControllerResult } from '../controllers/useAppController.ts'
 import type { NotificationMessage } from '../../types'
-
-const Live2DCanvas = lazy(async () => {
-  const module = await import('../../features/pet/components/Live2DCanvas')
-  return { default: module.Live2DCanvas }
-})
 
 // Maximum number of messages rendered at once. Older messages are hidden
 // behind a "load earlier" button to keep the DOM lean on long conversations.
@@ -143,37 +128,9 @@ export function LegacyPanelView({
   const image4ChatPreviewVariant = useMemo(() => getImage4ChatPreviewVariantSync(), [])
   const visionEnabled = modelSupportsVision(settings.model)
 
-  const ambientWeather = useAmbientWeather(
-    settings.toolWeatherDefaultLocation,
-    settings.toolWeatherEnabled && settings.ambientWeatherEnabled,
-    settings.uiLanguage,
-  )
-  const weatherCondition = useMemo(
-    () => {
-      if (settings.petWeatherPreview !== 'auto') return settings.petWeatherPreview
-      if (!ambientWeather) return null
-      return classifyWeatherCondition(ambientWeather.weatherCode, ambientWeather.windSpeedKmh)
-    },
-    [ambientWeather, settings.petWeatherPreview],
-  )
-  const [autoTimeBand, setAutoTimeBand] = useState(() => getTimeOfDayBand())
-  const [autoTimeBlend, setAutoTimeBlend] = useState(() => getTimeOfDayBlend())
-  const [panelClock, setPanelClock] = useState(() => new Date())
+  const { scene, ambientWeather, clock } = useSceneEnvironment(settings, true)
+  const panelClock = clock ?? panelSessionStartedAt
 
-  useEffect(() => {
-    const update = () => {
-      setPanelClock(new Date())
-      setAutoTimeBand(getTimeOfDayBand())
-      setAutoTimeBlend(getTimeOfDayBlend())
-    }
-    const intervalId = window.setInterval(update, 60 * 1000)
-    return () => window.clearInterval(intervalId)
-  }, [])
-  const timeBand = settings.petTimePreview !== 'auto'
-    ? PET_TIME_PREVIEW_BANDS[settings.petTimePreview]
-    : autoTimeBand
-  const timeBlend = settings.petTimePreview !== 'auto' ? undefined : autoTimeBlend
-  const panelSceneLocation = settings.petSceneLocation === 'off' ? 'fields' : settings.petSceneLocation
   const voiceStateLabel = getVoiceStateLabel(voice.voiceState, ti)
   const nextSchedulerStatusLabel = runtimeSnapshot.schedulerArmed
     ? runtimeSnapshot.activeTaskLabel
@@ -592,10 +549,7 @@ export function LegacyPanelView({
   return (
     <div className={`desktop-pet-root desktop-pet-root--panel ${characterPreset.themeClassName} ${panelCollapsed ? 'desktop-pet-root--panel-collapsed' : ''} ${hasModalOverlay ? 'desktop-pet-root--panel-modal-open' : ''}`}>
       <div className="panel-scene-layer" aria-hidden="true">
-        <SunlightTint timePreview={settings.petTimePreview}>
-          <SceneBackdrop location={panelSceneLocation} timeBand={timeBand} timeBlend={timeBlend} />
-          <WeatherAmbient condition={weatherCondition} />
-        </SunlightTint>
+        {scene}
         <div className="panel-scene-layer__veil" />
       </div>
       <section
@@ -719,21 +673,19 @@ export function LegacyPanelView({
               />
               <CrisisHotlinePanel locale={settings.uiLanguage} />
               <div className="image4-live2d-stage" aria-label={`${settings.companionName} Live2D`}>
-                <Suspense fallback={null}>
-                  <Live2DCanvas
-                    modelDefinition={petModel}
-                    mood={pet.mood}
-                    touchZone={pet.petTapActive ? pet.petTouchZone : null}
-                    isListening={voice.voiceState === 'listening'}
-                    isSpeaking={image4CompanionState.mode === 'speaking'}
-                    speechLevelSource={voice.speechLevelSource}
-                    gazeTarget={pet.gazeTarget}
-                    typingActivity={pet.typingActivity}
-                    mouseNearGlance={pet.mouseNearGlance} onModelBoundsChange={pet.setModelBounds} performanceCue={pet.petPerformanceCue}
-                    placement="pet-stage"
-                    paused={Boolean(onboardingGuide)}
-                  />
-                </Suspense>
+                <Live2DCanvas
+                  modelDefinition={petModel}
+                  mood={pet.mood}
+                  touchZone={pet.petTapActive ? pet.petTouchZone : null}
+                  isListening={voice.voiceState === 'listening'}
+                  isSpeaking={image4CompanionState.mode === 'speaking'}
+                  speechLevelSource={voice.speechLevelSource}
+                  gazeTarget={pet.gazeTarget}
+                  typingActivity={pet.typingActivity}
+                  mouseNearGlance={pet.mouseNearGlance} onModelBoundsChange={pet.setModelBounds} performanceCue={pet.petPerformanceCue}
+                  placement="pet-stage"
+                  paused={Boolean(onboardingGuide)}
+                />
                 {conversationSubtitle ? (
                   <p className="image4-live2d-subtitle">{shorten(conversationSubtitle, 22)}</p>
                 ) : null}

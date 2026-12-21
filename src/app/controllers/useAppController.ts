@@ -35,7 +35,7 @@ import { useSettingsSubscription } from './useSettingsSubscription.ts'
 import { useMcpServerSync } from '../../hooks/useMcpServerSync.ts'
 import { commitSettingsUpdate } from '../store/commitSettingsUpdate.ts'
 import { pruneLegacyStorageKeys } from '../../lib/storage.ts'
-import { subscribePetNotify } from '../../lib/petNotifyBus.ts'
+import { connectDesktopCues, subscribePetNotify } from '../../lib/petNotifyBus.ts'
 import { useAppViewModels } from './useAppViewModels.ts'
 import { useAutonomyAwareSendMessage } from './useAutonomyAwareSendMessage.ts'
 import { useAutonomyGoals } from './useAutonomyGoals.ts'
@@ -72,7 +72,7 @@ export function useAppController() {
   useSettingsSubscription(setSettings)
   useBudgetConfigSync(settings)
   useIntegrationWhitelists(settings)
-  useMcpServerSync(settings.mcpServers)
+  useMcpServerSync(settings.mcpServers, backgroundRuntimeOwner)
 
   const { goalsRef, setGoals } = useAutonomyGoals()
 
@@ -97,8 +97,9 @@ export function useAppController() {
   const debugConsole = useDebugConsole()
   const memory = useMemory({ settings })
   const desktopContext = useDesktopContext({ settingsRef, platformProfileRef, isActiveChatSessionRef: busyRef })
-  useGameIntegration({ settingsRef })
+  useGameIntegration(settings, backgroundRuntimeOwner)
   const pet = usePetBehavior({
+    proactivePresenceEnabled: settings.proactivePresenceEnabled,
     settingsRef,
     busyRef,
     voiceStateRef,
@@ -245,6 +246,8 @@ export function useAppController() {
     clearPetCue,
     markPetPresence,
   ])
+
+  useEffect(() => connectDesktopCues(view), [view])
 
   useControllerRefSync({
     addReminderTaskFnRef,
