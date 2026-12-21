@@ -35,6 +35,121 @@ Outbound reminder broadcast stays on the host path
 (`src/features/integrations/channelBroadcast.ts`) and still applies
 `isActionAllowed('send')` plus the owner/allowlist gates.
 
+## Pet renderer
+
+Each renderer shares one Live2D texture pool across its canvases. Model loads
+register URLs before returning to the timeout race. A model destroy event
+releases its references. Eviction waits for outstanding loads, including late
+results, and the next load waits for Pixi to finish unloading unused URLs.
+The pool closes decoded ImageBitmaps after Pixi destroys the texture source.
+
+### Gaze and motion
+
+Cubism applies the previous focus before physics. The frame controller sets
+the next head target and adds the remaining eye offset. Idle eye hops affect
+only the eyes. Strong sustained tracking reduces conflicting idle motion
+while explicit performance cues keep their authored angles.
+
+### Texture retirement measurements
+
+The control disabled unloading in a disposable test renderer. Each step
+waited for the first frame plus one second and sampled the renderer working
+set five times at 250 ms intervals. GPU memory was measured separately.
+
+Local macOS observations in MiB, median of three run medians per arm
+in a 520 × 760 Electron window, without forced garbage collection.
+
+| Mode | Mao | Haru | Hiyori | Mao again |
+| --- | ---: | ---: | ---: | ---: |
+| Keep old assets | 198.5 | 250.5 | 284.4 | 276.8 |
+| Unload only (intermediate build) | 198.4 | 234.8 | 268.4 | 211.5 |
+| Unload and close bitmaps | 198.6 | 234.9 | 237.2 | 212.8 |
+
+These short samples cover model switches. They do not measure peak usage,
+long-term idle memory, or the full application footprint.
+
+## On-demand inference resources
+
+Each renderer owns separate single-instance pools for OCR and the
+Transformers feature extractor. Concurrent users of the same key share
+startup. A language or model change waits for active work and cleanup.
+Failures retire the instance so later requests can retry. The idle clock
+starts when the last caller finishes. OCR workers terminate after 60 seconds
+and embedding pipelines dispose after five minutes. Disposing sessions does
+not guarantee that the browser returns its WASM heap to the OS.
+The local hash and Ollama paths bypass both pools.
+
+The main process filters by layer, embedding model and dimensions before
+sending a packed Float64 matrix to the search worker. Only scores and row
+indices come back with the scrubbed buffer. Memory text stays in the main
+process until result assembly. The store keeps at most one reusable buffer
+of up to 16 MiB and retires the worker and buffer after 30 idle seconds.
+
+Vector persistence keeps the version 1 JSON format. Snapshot writes serialize
+batches of roughly 128K characters to a temporary file, then rename it. A
+cold flush checks for journals before loading any rows. Startup replays older
+compaction journals before active ones, line by line. A failed write keeps
+both journals. If a mutation overlaps serialization, the journal stays in
+place for replay or the next flush. Concurrent flushes wait for the writer
+and recheck for changes before returning.
+
+## Communication paths
+
+Chat storage broadcasts carry the key and timestamp only. The other renderer
+reads the latest persisted thread and merges local card decisions and inline
+images. The `/search` command scans the current thread's user and assistant
+messages on demand, keeping five candidates. No parallel chat index needs
+rebuilding on history replacement or clearing. Explicit core sessions still
+support scoped searches over their stored messages.
+
+Session archive writes coalesce by session ID over 500 ms. Reads overlay pending
+edits immediately. The timer and update shutdown share the same flush path,
+which re-reads the archive before merging edits. A failed merge stays pending
+for retry. Explicit replacement uses the supplied snapshot, and a privacy
+purge cancels queued edits. The archive retains 30 sessions of up to 500
+messages each. Timed merges use a shared Web Lock across renderers. Only one lock request
+per renderer waits for the archive. A newer edit waits for its own debounce
+deadline. Settings and the Dream log use separate locks through the same helper.
+Synchronous shutdown writes and environments without Web Locks cannot provide
+cross-window exclusion. Edits to the same session ID use the last committed
+version.
+
+The pet renderer owns configuration sync for the main-process MCP host and
+the optional game gateways. Both windows subscribe to shared settings. Closing
+the panel leaves these connections intact. MCP sync keeps one request in flight
+and only the latest pending configuration. Each game gateway waits for its own
+previous disconnect before opening a replacement. The game build flag and IPC
+authorization checks still apply.
+
+Telegram and Discord connect through separate Electron gateways and IPC
+handlers. Their renderer bridge controllers forward authorized owner messages
+through a bounded busy-aware queue to the companion chat. Each queued message
+retains its originating chat/channel and message metadata; the active turn's
+reply uses that captured target rather than the most recently received message.
+If the active target is unavailable, automatic delivery is skipped. Voice-note
+replies retain the modality of the triggering Telegram message.
+
+The shared bridge session owns each connection's queue and reply history.
+Disabled integrations and windows without runtime ownership allocate neither.
+Replacing the token or allowlist retires that session. Late Telegram voice
+transcripts from retired sessions are discarded before routing.
+
+Reminder broadcasts resolve owner Telegram chats and allowlisted known Discord
+channels before dispatch. `src/features/integrations/channelDelivery.ts`
+defines the shared destination and delivery-result contract and normalizes an
+individual send failure, so a failed target does not prevent later sends. The
+existing permission and allowlist checks remain in the broadcast caller. This
+contract currently covers reminder broadcasts only; it is not a general
+gateway, message-origin schema, or durable delivery queue. Notification RSS
+and webhook ingestion continue to use the separate main-process notification
+bridge. No external messaging framework or new runtime dependency is needed.
+
+The next design work is to map these paths and measure their runtime costs,
+then address demonstrated gaps in origin tracking, cancellation, backpressure,
+and lifecycle management without weakening existing authorization. Proposed
+architecture standards and measurement conditions are in
+`docs/ARCHITECTURE-STANDARDS-DRAFT.md`; they are not claims of measured results.
+
 Product architecture note: Nexus should remain a desktop companion first. The
 storage, IPC, audit, and permission work in the v1.0 track exists to make
 companionship safer and more transparent, especially around local memory. It is
@@ -349,7 +464,19 @@ Current baseline:
   `NEXUS_ENABLE_LOCAL_DATA_CHAT_MIGRATION=1`. The renderer only selects this
   path when the authority feature flag, runtime-mirror consent, and authority
   consent are all present; failed or unavailable reads fall back to the
-  localStorage cache. M5 also has a hidden runtime mirror for the current live
+  localStorage cache. The history panel waits for that read before loading
+  any fallback. SQLite iterates records one at a time. Passing null requests
+  summaries (metadata, count and last message text), passing a validated ID
+  returns only that record by primary key with display fields, and omitting the argument
+  preserves full readback. The cache uses the same view projection. Counts
+  cover the requested scope. Views omit tool results and reasoning and
+  must never be saved as full sessions. Collapse discards the transcript
+  without a read. Only the legacy localStorage path still parses the entire
+  archive on expansion because its sessions share a single JSON value.
+  For a bounded archive with explicit IDs and one match, expansion normalizes
+  only that session. Duplicate matches, missing IDs, oversized archives and
+  pending edits retain the full merge and ranking rules.
+  M5 also has a hidden runtime mirror for the current live
   chat session: it requires the main-process migration flag, the renderer
   runtime-mirror flag, and explicit hidden Settings consent before the renderer
   sends a debounced best-effort SQLite mirror write. The mirror reuses the
@@ -730,11 +857,40 @@ notification.
 
 ## Feature Notes
 
+### Deferred decisions and chat requests
+
+The history UI imports the chat archive surface and a single summary slot.
+The request runtime has its own entry point in `features/chat/runtime.ts`.
+The reply runner loads the streaming stage after prompt assembly, rechecking
+turn ownership before starting playback or issuing the request. The proactive
+controller loads its decision pipeline only after the background policy and
+cadence gates allow a decision. Keep both paths out of eager build groups.
+
+Summary reuse checks the whole transcript with SHA-256. Replacing or clearing
+history swaps the cache slot, so an older response cannot repopulate it.
+
 ### Voice
 
 - `features/voice/` owns session state machines, text cleanup, VAD helpers,
   wake word runtime, streaming TTS helpers, local STT adapters, speech provider
   settings views, and speech service connection request builders.
+- `features/hearing/pcmInput.ts` owns the microphone graph and serialized
+  PCM delivery for Paraformer, SenseVoice and Tencent. Stop drains accepted
+  frames before finalization. Abort discards them. Pending audio is limited
+  to approximately ten seconds. Only callers needing a recording or an
+  intermediate recognition snapshot retain the full audio.
+- `electron/services/speechRecognizer.js` manages native recognizer discovery,
+  initialization and idle release for SenseVoice and Paraformer. Each model
+  candidate checks user then bundled roots for a complete set of nonempty
+  files in one directory. Availability checks can skip native loading if no
+  model exists. Explicit status queries still probe the binding to distinguish
+  a missing engine from a missing model. Each engine owns its stream state.
+- Wake word probes prepare candidate strings in memory. Only detector
+  initialization writes an overlay under userData. The spotter selects a
+  matching encoder, decoder and joiner from one installation. The input
+  level diagnostic stops scanning a 50-chunk window once a sample reaches
+  the threshold. The decoder always receives the full waveform. A sustained
+  quiet period emits one warning after two quiet windows and rearms on sound.
 - `hooks/useVoice.ts` is the React orchestration seam for the voice runtime.
 
 ### Tools
