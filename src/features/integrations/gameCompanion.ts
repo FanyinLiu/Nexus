@@ -43,7 +43,7 @@ export type IntegrationStatusRow = {
 }
 
 type SyncGameConnectionsOptions = {
-  settings: GameCompanionSettings
+  settings: Partial<GameCompanionSettings>
   connected: GameConnectionFlags
   client: GameCompanionClient | null | undefined
   env?: EnvLike

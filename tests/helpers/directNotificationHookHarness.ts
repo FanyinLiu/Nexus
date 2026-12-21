@@ -78,7 +78,7 @@ export function createHookRenderer<P, R>(hookFn: (props: P) => R) {
         || deps.length !== prev.deps.length
         || deps.some((dep, i) => !Object.is(dep, prev.deps![i]))
       if (changed) {
-        effects[index] = { deps }
+        effects[index] = { deps, cleanup: prev?.cleanup }
         pending.push({ index, callback })
       }
     },

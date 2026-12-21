@@ -1,46 +1,48 @@
-import { useEffect, useRef } from 'react'
-import { syncGameConnections } from '../features/integrations/gameCompanion.ts'
+import { useEffect, useMemo, useRef } from 'react'
+import { isGameCompanionEnabled, syncGameConnections, type GameCompanionSettings } from '../features/integrations/gameCompanion.ts'
 import { getRedactedLogErrorMessage } from '../lib/logRedaction.ts'
-import type { AppSettings } from '../types'
 
-type UseGameIntegrationParams = {
-  settingsRef: React.RefObject<AppSettings>
+// Await the previous target's disconnect before opening its replacement.
+// A cancelled pending start never touches the shared main-process gateway.
+function useGateway(settings: Partial<GameCompanionSettings> | null) {
+  const closing = useRef<Promise<unknown> | undefined>(undefined)
+  useEffect(() => {
+    if (!settings) return
+    const client = window.desktopPet
+    let cancelled = false
+    let session: ReturnType<typeof syncGameConnections> | undefined
+    void Promise.resolve(closing.current).then(() => {
+      if (cancelled) return
+      session = syncGameConnections({
+        settings,
+        connected: { minecraft: false, factorio: false },
+        client,
+        onMinecraftError: (err) => {
+          console.warn('[game-integration] minecraft auto-connect failed:', getRedactedLogErrorMessage(err))
+        },
+        onFactorioError: (err) => {
+          console.warn('[game-integration] factorio auto-connect failed:', getRedactedLogErrorMessage(err))
+        },
+      })
+    })
+    return () => {
+      cancelled = true
+      if (session?.minecraft) closing.current = client?.minecraftDisconnect?.().catch(() => {})
+      if (session?.factorio) closing.current = client?.factorioDisconnect?.().catch(() => {})
+    }
+  }, [settings])
 }
 
-export function useGameIntegration({ settingsRef }: UseGameIntegrationParams) {
-  const mcConnectedRef = useRef(false)
-  const fcConnectedRef = useRef(false)
-
-  useEffect(() => {
-    const settings = settingsRef.current
-    const next = syncGameConnections({
-      settings,
-      connected: {
-        minecraft: mcConnectedRef.current,
-        factorio: fcConnectedRef.current,
-      },
-      client: window.desktopPet,
-      onMinecraftError: (err) => {
-        console.warn('[game-integration] minecraft auto-connect failed:', getRedactedLogErrorMessage(err))
-        mcConnectedRef.current = false
-      },
-      onFactorioError: (err) => {
-        console.warn('[game-integration] factorio auto-connect failed:', getRedactedLogErrorMessage(err))
-        fcConnectedRef.current = false
-      },
-    })
-    mcConnectedRef.current = next.minecraft
-    fcConnectedRef.current = next.factorio
-  })
-
-  useEffect(() => {
-    return () => {
-      if (mcConnectedRef.current) {
-        window.desktopPet?.minecraftDisconnect?.().catch(() => {})
-      }
-      if (fcConnectedRef.current) {
-        window.desktopPet?.factorioDisconnect?.().catch(() => {})
-      }
-    }
-  }, [])
+export function useGameIntegration(settings: GameCompanionSettings, owner: boolean) {
+  const enabled = owner && isGameCompanionEnabled()
+  const {
+    minecraftIntegrationEnabled, minecraftServerAddress, minecraftServerPort, minecraftUsername,
+    factorioIntegrationEnabled, factorioServerAddress, factorioServerPort,
+  } = settings
+  useGateway(useMemo(() => enabled && minecraftIntegrationEnabled
+    ? { minecraftIntegrationEnabled, minecraftServerAddress, minecraftServerPort, minecraftUsername }
+    : null, [enabled, minecraftIntegrationEnabled, minecraftServerAddress, minecraftServerPort, minecraftUsername]))
+  useGateway(useMemo(() => enabled && factorioIntegrationEnabled
+    ? { factorioIntegrationEnabled, factorioServerAddress, factorioServerPort }
+    : null, [enabled, factorioIntegrationEnabled, factorioServerAddress, factorioServerPort]))
 }

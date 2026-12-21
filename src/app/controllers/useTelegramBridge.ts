@@ -1,52 +1,19 @@
 import { useCallback, useEffect, useRef } from 'react'
-import type { AppSettings, DebugConsoleEventSource } from '../../types'
+import type { AppSettings } from '../../types'
+import { useBridgeSession, type BridgeOptions } from './useBridgeSession.ts'
 import type { AssistantReplyDeliveredPayload } from '../../hooks/chat/types.ts'
 import { useTelegramGateway, type TelegramIncoming } from '../../hooks/useTelegramGateway.ts'
 import { rememberTelegramChatId } from '../../lib/coreRuntime.ts'
 import { isActionAllowed } from '../../features/integrations/permissions.ts'
 import {
-  type BridgeForwardQueue,
-  createBridgeForwardQueue,
   decideBridgeAutoReply,
   isTelegramVoiceCompatibleMime,
   parseCsvIdSet,
-  resolveBridgeReplyTarget,
 } from './bridgeUtils.ts'
 import { routeTelegramMessage } from './telegramMessageRouter.ts'
 import { useTranslation } from '../../i18n/useTranslation.ts'
 
-type ChatBridge = {
-  pushCompanionNotice?: (payload: {
-    chatContent: string
-    bubbleContent?: string
-    speechContent?: string
-    dedupeKey?: string
-    autoHideMs?: number
-  }) => Promise<void>
-  sendMessage?: (
-    text?: string,
-    options?: { source?: 'text' | 'voice' | 'telegram' | 'discord' | 'notification'; traceId?: string },
-  ) => Promise<unknown>
-}
-
-type DebugConsoleBridge = {
-  appendDebugConsoleEvent: (event: {
-    source: DebugConsoleEventSource
-    title: string
-    detail: string
-  }) => void
-}
-
-export type UseTelegramBridgeOptions = {
-  settingsRef: React.RefObject<AppSettings>
-  enabled: boolean
-  runtimeOwner?: boolean
-  botToken: string
-  allowedChatIds: string
-  chat: ChatBridge
-  busyRef: React.RefObject<boolean>
-  debugConsole: DebugConsoleBridge
-}
+export type UseTelegramBridgeOptions = BridgeOptions & { allowedChatIds: string }
 
 type TelegramChatEntry = { chatId: number; messageId: number; isOwner: boolean; wasVoice: boolean }
 
@@ -83,58 +50,23 @@ async function transcribeTelegramVoice(
   }
 }
 
-export function useTelegramBridge({
-  settingsRef,
-  enabled,
-  runtimeOwner = true,
-  botToken,
-  allowedChatIds,
-  chat,
-  busyRef,
-  debugConsole,
-}: UseTelegramBridgeOptions) {
+export function useTelegramBridge(options: UseTelegramBridgeOptions) {
+  const { settingsRef, enabled, runtimeOwner = true, botToken, allowedChatIds, chat, debugConsole } = options
+  const sessionRef = useBridgeSession<number, TelegramChatEntry>('telegram', options, allowedChatIds)
   const { t } = useTranslation()
-  const lastTelegramChatRef = useRef<TelegramChatEntry | null>(null)
-  // Per-chatId tracking so concurrent Telegram chats don't overwrite each other.
-  const telegramChatMapRef = useRef<Map<number, TelegramChatEntry>>(new Map())
   const telegramSendMessageRef = useRef<(chatId: number, text: string, replyTo?: number) => Promise<void>>(undefined)
-  const chatRef = useRef(chat)
-  useEffect(() => { chatRef.current = chat }, [chat])
-
-  // Retry bridge messages that arrive while the assistant is mid-reply
-  // instead of silently dropping them (the busy gate in useChat.sendMessage
-  // returns false and previously nobody listened). Created in an effect —
-  // not useMemo — because the queue closes over refs, which render-phase
-  // code is not allowed to touch.
-  const forwardQueueRef = useRef<BridgeForwardQueue | null>(null)
-  useEffect(() => {
-    const queue = createBridgeForwardQueue({
-      send: async (text) => {
-        const result = await chatRef.current.sendMessage?.(text, { source: 'telegram' })
-        return result !== false
-      },
-      isBusy: () => Boolean(busyRef.current),
-      onDrop: (text, reason) => {
-        debugConsole.appendDebugConsoleEvent({
-          source: 'autonomy',
-          title: 'Telegram message dropped',
-          detail: `${reason}: textLength=${text.length}`,
-        })
-      },
-    })
-    forwardQueueRef.current = queue
-    return () => {
-      queue.dispose()
-      forwardQueueRef.current = null
-    }
-  }, [busyRef, debugConsole])
 
   const handleTelegramMessage = useCallback((msg: TelegramIncoming) => {
+    const session = sessionRef.current
+    if (!session) return
     const routeDeps = {
       appendDebugConsoleEvent: debugConsole.appendDebugConsoleEvent,
       pushCompanionNotice: chat.pushCompanionNotice,
       sendMessage: async (text?: string) => {
-        if (text) forwardQueueRef.current?.push(text)
+        if (text) session.queue.push({
+          text,
+          target: { chatId: msg.chatId, messageId: msg.messageId, isOwner: true, wasVoice: msg.media === 'voice' },
+        })
         return undefined
       },
     }
@@ -148,6 +80,7 @@ export function useTelegramBridge({
       // local transcript creation for somebody else's message.
       void (async () => {
         const transcript = await transcribeTelegramVoice(msg, settingsRef.current)
+        if (session !== sessionRef.current) return
         if (transcript) {
           routeTelegramMessage({ ...msg, text: transcript, media: null }, settingsRef.current, t, routeDeps)
         } else {
@@ -164,10 +97,9 @@ export function useTelegramBridge({
     }
 
     const chatEntry: TelegramChatEntry = { chatId: msg.chatId, messageId: msg.messageId, isOwner, wasVoice }
-    lastTelegramChatRef.current = chatEntry
-    telegramChatMapRef.current.set(msg.chatId, chatEntry)
+    session.remember(msg.chatId, chatEntry)
     rememberTelegramChatId(msg.chatId)
-  }, [chat, debugConsole, settingsRef, t])
+  }, [chat, debugConsole, sessionRef, settingsRef, t])
 
   const gateway = useTelegramGateway({
     botToken,
@@ -197,11 +129,7 @@ export function useTelegramBridge({
       ? undefined
       : typeof messageId === 'number' ? messageId : Number.parseInt(messageId, 10)
 
-    const target = resolveBridgeReplyTarget(
-      telegramChatMapRef.current,
-      lastTelegramChatRef.current,
-      Number.isFinite(resolvedChatId) ? resolvedChatId : undefined,
-    )
+    const target = sessionRef.current?.resolve(Number.isFinite(resolvedChatId) ? resolvedChatId : undefined)
     if (!target || !telegramSendMessageRef.current) return false
     if (!isActionAllowed(settingsRef.current, 'telegram', 'send')) {
       debugConsole.appendDebugConsoleEvent({
@@ -226,14 +154,14 @@ export function useTelegramBridge({
       })
       return false
     }
-  }, [debugConsole, settingsRef])
+  }, [debugConsole, sessionRef, settingsRef])
 
   // Route a completed companion reply back to the chat that triggered it.
   // Text goes out first; the voice note is best-effort on top — a TTS or
   // upload failure must never take the text reply down with it.
   const deliverAssistantReply = useCallback(async (payload: AssistantReplyDeliveredPayload) => {
     const settings = settingsRef.current
-    const target = lastTelegramChatRef.current
+    const target = sessionRef.current?.active ?? null
     const decision = decideBridgeAutoReply({
       autoReplyEnabled: settings.telegramAutoReplyEnabled,
       permissionMode: settings.telegramPermissionMode,
@@ -303,7 +231,7 @@ export function useTelegramBridge({
         detail: error instanceof Error ? error.message : String(error),
       })
     }
-  }, [debugConsole, settingsRef])
+  }, [debugConsole, sessionRef, settingsRef])
 
   return { gateway, replyTo, deliverAssistantReply }
 }

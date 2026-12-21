@@ -43,35 +43,38 @@ export function usePollingScheduler<TLive>({
   live,
   tick,
 }: UsePollingSchedulerOptions<TLive>) {
-  const liveRef = useRef(live)
+  const latest = useRef({ live, tick })
   useEffect(() => {
-    liveRef.current = live
-  }, [live])
-
-  // Latest-tick ref: the interval effect must not re-run (and re-fire the
-  // immediate tick) just because the caller rebuilt its tick closure.
-  const tickRef = useRef(tick)
-  useEffect(() => {
-    tickRef.current = tick
-  }, [tick])
+    latest.current = { live, tick }
+  }, [live, tick])
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') return
     if (requireNotificationBridge && !window.desktopPet?.showProactiveNotification) return
 
-    let stopped = false
-    const isStopped = () => stopped
-    const runTick = () => {
-      if (stopped) return
-      void tickRef.current(liveRef.current, isStopped)
-    }
-
-    runTick()
-    if (intervalMs === undefined) return
-    const id = window.setInterval(runTick, intervalMs)
-    return () => {
-      stopped = true
-      window.clearInterval(id)
-    }
+    return startPolling((isStopped) => latest.current.tick(latest.current.live, isStopped), intervalMs)
   }, [enabled, intervalMs, requireNotificationBridge])
+}
+
+/** Skip missed intervals instead of accumulating work behind a slow request. */
+function startPolling(tick: (isStopped: () => boolean) => void | Promise<void>, intervalMs?: number) {
+  let stopped = false
+  let running = false
+  const isStopped = () => stopped
+  const run = async () => {
+    if (stopped || running) return
+    running = true
+    try {
+      await tick(isStopped)
+    } finally {
+      running = false
+    }
+  }
+
+  void run()
+  const id = intervalMs === undefined ? undefined : window.setInterval(run, intervalMs)
+  return () => {
+    stopped = true
+    if (id !== undefined) window.clearInterval(id)
+  }
 }

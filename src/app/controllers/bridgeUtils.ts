@@ -63,8 +63,8 @@ export function isTelegramVoiceCompatibleMime(mimeType: string): boolean {
 
 // ── Busy-aware forward queue ─────────────────────────────────────────────────
 
-export type BridgeForwardQueue = {
-  push: (text: string) => void
+export type BridgeForwardQueue<T = string> = {
+  push: (item: T) => void
   dispose: () => void
   /** Visible for tests/diagnostics. */
   size: () => number
@@ -77,18 +77,29 @@ export type BridgeForwardQueue = {
  * only gives up — loudly, via onDrop — when a send is rejected while idle
  * (a real refusal, e.g. the crisis panel) or the queue overflows.
  */
-export function createBridgeForwardQueue(options: {
-  send: (text: string) => Promise<boolean>
+export function createBridgeForwardQueue<T = string>(options: {
+  send: (item: T) => Promise<boolean>
   isBusy: () => boolean
-  onDrop: (text: string, reason: 'overflow' | 'rejected') => void
+  onDrop: (item: T, reason: 'overflow' | 'rejected') => void
   retryMs?: number
   maxQueue?: number
   schedule?: (fn: () => void, ms: number) => void
-}): BridgeForwardQueue {
+}): BridgeForwardQueue<T> {
   const retryMs = options.retryMs ?? 2_500
   const maxQueue = options.maxQueue ?? 16
-  const schedule = options.schedule ?? ((fn, ms) => { setTimeout(fn, ms) })
-  const queue: string[] = []
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let waiting = false
+  function retry() {
+    if (waiting || disposed) return
+    waiting = true
+    const resume = () => {
+      waiting = false
+      void drain()
+    }
+    if (options.schedule) options.schedule(resume, retryMs)
+    else timer = setTimeout(resume, retryMs)
+  }
+  const queue: T[] = []
   let draining = false
   let disposed = false
 
@@ -98,11 +109,20 @@ export function createBridgeForwardQueue(options: {
     try {
       while (queue.length > 0 && !disposed) {
         if (options.isBusy()) {
-          schedule(() => { void drain() }, retryMs)
+          retry()
           return
         }
         const text = queue[0]
-        const accepted = await options.send(text)
+        let accepted: boolean
+        try {
+          accepted = await options.send(text)
+        } catch {
+          if (disposed) return
+          queue.shift()
+          options.onDrop(text, 'rejected')
+          continue
+        }
+        if (disposed) return
         if (accepted) {
           queue.shift()
           continue
@@ -110,7 +130,7 @@ export function createBridgeForwardQueue(options: {
         if (options.isBusy()) {
           // Lost the race: something else started a turn between our check
           // and the send. Keep the message and retry after the turn ends.
-          schedule(() => { void drain() }, retryMs)
+          retry()
           return
         }
         queue.shift()
@@ -122,10 +142,15 @@ export function createBridgeForwardQueue(options: {
   }
 
   return {
-    push(text: string) {
+    push(text: T) {
       if (disposed) return
       if (queue.length >= maxQueue) {
-        const dropped = queue.shift()
+        // The outstanding send still owns the head until it settles.
+        if (draining && queue.length === 1) {
+          options.onDrop(text, 'overflow')
+          return
+        }
+        const [dropped] = queue.splice(draining ? 1 : 0, 1)
         if (dropped !== undefined) options.onDrop(dropped, 'overflow')
       }
       queue.push(text)
@@ -133,6 +158,7 @@ export function createBridgeForwardQueue(options: {
     },
     dispose() {
       disposed = true
+      if (timer !== undefined) clearTimeout(timer)
       queue.length = 0
     },
     size: () => queue.length,

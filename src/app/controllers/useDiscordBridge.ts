@@ -1,113 +1,44 @@
 import { useCallback, useEffect, useRef } from 'react'
-import type { AppSettings, DebugConsoleEventSource } from '../../types'
+import { useBridgeSession, type BridgeOptions } from './useBridgeSession.ts'
 import type { AssistantReplyDeliveredPayload } from '../../hooks/chat/types.ts'
 import { useDiscordGateway, type DiscordIncoming } from '../../hooks/useDiscordGateway.ts'
 import { rememberDiscordChannelId } from '../../lib/coreRuntime.ts'
 import { isActionAllowed } from '../../features/integrations/permissions.ts'
 import {
-  type BridgeForwardQueue,
-  createBridgeForwardQueue,
   decideBridgeAutoReply,
-  resolveBridgeReplyTarget,
 } from './bridgeUtils.ts'
 import { routeDiscordMessage } from './discordMessageRouter.ts'
 import { useTranslation } from '../../i18n/useTranslation.ts'
 
-type ChatBridge = {
-  pushCompanionNotice?: (payload: {
-    chatContent: string
-    bubbleContent?: string
-    speechContent?: string
-    dedupeKey?: string
-    autoHideMs?: number
-  }) => Promise<void>
-  sendMessage?: (
-    text?: string,
-    options?: { source?: 'text' | 'voice' | 'telegram' | 'discord' | 'notification'; traceId?: string },
-  ) => Promise<unknown>
-}
-
-type DebugConsoleBridge = {
-  appendDebugConsoleEvent: (event: {
-    source: DebugConsoleEventSource
-    title: string
-    detail: string
-  }) => void
-}
-
-export type UseDiscordBridgeOptions = {
-  settingsRef: React.RefObject<AppSettings>
-  enabled: boolean
-  runtimeOwner?: boolean
-  botToken: string
-  allowedChannelIds: string
-  chat: ChatBridge
-  busyRef: React.RefObject<boolean>
-  debugConsole: DebugConsoleBridge
-}
+export type UseDiscordBridgeOptions = BridgeOptions & { allowedChannelIds: string }
 
 type DiscordChannelEntry = { channelId: string; messageId: string; isOwner: boolean }
 
-export function useDiscordBridge({
-  settingsRef,
-  enabled,
-  runtimeOwner = true,
-  botToken,
-  allowedChannelIds,
-  chat,
-  busyRef,
-  debugConsole,
-}: UseDiscordBridgeOptions) {
+export function useDiscordBridge(options: UseDiscordBridgeOptions) {
+  const { settingsRef, enabled, runtimeOwner = true, botToken, allowedChannelIds, chat, debugConsole } = options
+  const sessionRef = useBridgeSession<string, DiscordChannelEntry>('discord', options, allowedChannelIds)
   const { t } = useTranslation()
-  const lastDiscordChannelRef = useRef<DiscordChannelEntry | null>(null)
-  // Per-channelId tracking so concurrent Discord channels don't overwrite each other.
-  const discordChannelMapRef = useRef<Map<string, DiscordChannelEntry>>(new Map())
   const discordSendMessageRef = useRef<(channelId: string, text: string, replyTo?: string) => Promise<void>>(undefined)
-  const chatRef = useRef(chat)
-  useEffect(() => { chatRef.current = chat }, [chat])
-
-  // Retry bridge messages that arrive while the assistant is mid-reply
-  // instead of silently dropping them (same rationale as the Telegram queue).
-  // Created in an effect — not useMemo — because the queue closes over refs,
-  // which render-phase code is not allowed to touch.
-  const forwardQueueRef = useRef<BridgeForwardQueue | null>(null)
-  useEffect(() => {
-    const queue = createBridgeForwardQueue({
-      send: async (text) => {
-        const result = await chatRef.current.sendMessage?.(text, { source: 'discord' })
-        return result !== false
-      },
-      isBusy: () => Boolean(busyRef.current),
-      onDrop: (text, reason) => {
-        debugConsole.appendDebugConsoleEvent({
-          source: 'autonomy',
-          title: 'Discord message dropped',
-          detail: `${reason}: textLength=${text.length}`,
-        })
-      },
-    })
-    forwardQueueRef.current = queue
-    return () => {
-      queue.dispose()
-      forwardQueueRef.current = null
-    }
-  }, [busyRef, debugConsole])
 
   const handleDiscordMessage = useCallback((msg: DiscordIncoming) => {
+    const session = sessionRef.current
+    if (!session) return
     const isOwner = routeDiscordMessage(msg, settingsRef.current, t, {
       appendDebugConsoleEvent: debugConsole.appendDebugConsoleEvent,
       pushCompanionNotice: chat.pushCompanionNotice,
       sendMessage: async (text?: string) => {
-        if (text) forwardQueueRef.current?.push(text)
+        if (text) session.queue.push({
+          text,
+          target: { channelId: msg.channelId, messageId: msg.messageId, isOwner: true },
+        })
         return undefined
       },
     }).isOwner
 
     const channelEntry: DiscordChannelEntry = { channelId: msg.channelId, messageId: msg.messageId, isOwner }
-    lastDiscordChannelRef.current = channelEntry
-    discordChannelMapRef.current.set(msg.channelId, channelEntry)
+    session.remember(msg.channelId, channelEntry)
     rememberDiscordChannelId(msg.channelId)
-  }, [chat, debugConsole, settingsRef, t])
+  }, [chat, debugConsole, sessionRef, settingsRef, t])
 
   const gateway = useDiscordGateway({
     botToken,
@@ -125,11 +56,7 @@ export function useDiscordBridge({
   // to that specific channel; otherwise falls back to the most recent incoming.
   // Returns true only when the message actually went out.
   const replyTo = useCallback(async (text: string, channelId?: string, messageId?: string): Promise<boolean> => {
-    const target = resolveBridgeReplyTarget(
-      discordChannelMapRef.current,
-      lastDiscordChannelRef.current,
-      channelId,
-    )
+    const target = sessionRef.current?.resolve(channelId)
     if (!target || !discordSendMessageRef.current) return false
     if (!isActionAllowed(settingsRef.current, 'discord', 'send')) {
       debugConsole.appendDebugConsoleEvent({
@@ -150,13 +77,13 @@ export function useDiscordBridge({
       })
       return false
     }
-  }, [debugConsole, settingsRef])
+  }, [debugConsole, sessionRef, settingsRef])
 
   // Route a completed companion reply back to the channel that triggered it.
   // Text first; the audio attachment is best-effort on top.
   const deliverAssistantReply = useCallback(async (payload: AssistantReplyDeliveredPayload) => {
     const settings = settingsRef.current
-    const target = lastDiscordChannelRef.current
+    const target = sessionRef.current?.active ?? null
     const decision = decideBridgeAutoReply({
       autoReplyEnabled: settings.discordAutoReplyEnabled,
       permissionMode: settings.discordPermissionMode,
@@ -217,7 +144,7 @@ export function useDiscordBridge({
         detail: error instanceof Error ? error.message : String(error),
       })
     }
-  }, [debugConsole, settingsRef])
+  }, [debugConsole, sessionRef, settingsRef])
 
   return { gateway, replyTo, deliverAssistantReply }
 }

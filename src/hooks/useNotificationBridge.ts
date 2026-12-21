@@ -71,11 +71,14 @@ export function useNotificationBridge({
     if (changed) commitMessages(next)
   }, [commitMessages])
 
+  const hasSnoozedMessages = messages.some((message) => Boolean(message.snoozedUntil))
+
   useEffect(() => {
+    if (!hasSnoozedMessages) return
     if (!runtimeOwner) return
     const intervalId = window.setInterval(pruneExpiredSnoozes, 30_000)
     return () => { window.clearInterval(intervalId) }
-  }, [pruneExpiredSnoozes, runtimeOwner])
+  }, [hasSnoozedMessages, pruneExpiredSnoozes, runtimeOwner])
 
   // ── Channel management (via IPC to main process) ───────────────────────────
 

@@ -11,10 +11,13 @@ import type { McpServerConfig } from '../types'
  * re-renders when the array reference changes but the content doesn't
  * — otherwise every settings save would force a reconcile pass.
  */
-export function useMcpServerSync(mcpServers: McpServerConfig[] | undefined) {
-  const lastSignatureRef = useRef<string>('')
+export function useMcpServerSync(mcpServers: McpServerConfig[] | undefined, owner: boolean) {
+  const applied = useRef<string | null>('[]')
+  const running = useRef(false)
+  const pending = useRef<(() => void) | null>(null)
 
   useEffect(() => {
+    if (!owner) return
     const bridge = window.desktopPet
     if (!bridge?.mcpSyncServers) return
 
@@ -30,15 +33,25 @@ export function useMcpServerSync(mcpServers: McpServerConfig[] | undefined) {
       ...(server.env ? { env: server.env } : {}),
     }))
     const signature = JSON.stringify(sanitized)
-    if (signature === lastSignatureRef.current) return
-    if (list.length === 0 && lastSignatureRef.current === '') {
-      lastSignatureRef.current = signature
-      return
+    // Coalesce superseded edits while the host is still stopping old servers.
+    const sync = async () => {
+      if (signature === applied.current) return
+      running.current = true
+      try {
+        await bridge.mcpSyncServers({ servers: sanitized })
+        applied.current = signature
+      } catch (error) {
+        applied.current = null
+        console.warn('[MCP] sync failed:', getRedactedLogErrorMessage(error))
+      } finally {
+        running.current = false
+        const next = pending.current
+        pending.current = null
+        next?.()
+      }
     }
-    lastSignatureRef.current = signature
-
-    void bridge.mcpSyncServers({ servers: sanitized }).catch((error: unknown) => {
-      console.warn('[MCP] sync failed:', getRedactedLogErrorMessage(error))
-    })
-  }, [mcpServers])
+    if (running.current) pending.current = sync
+    else void sync()
+    return () => { pending.current = null }
+  }, [mcpServers, owner])
 }

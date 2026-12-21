@@ -10,15 +10,9 @@ import { isActionAllowed } from './permissions.ts'
 import { parseDiscordChannelIdList, parseTelegramChatIdList } from './allowlists.ts'
 import { listKnownDiscordChannelIds } from '../../lib/coreRuntime.ts'
 import type { AppSettings } from '../../types/index.ts'
+import { deliverToChannel, type ChannelDeliveryResult } from './channelDelivery.ts'
 
-type BroadcastChannelId = 'telegram' | 'discord'
-
-export type BroadcastResult = {
-  channelId: BroadcastChannelId
-  target: string
-  ok: boolean
-  error?: string
-}
+export type BroadcastResult = ChannelDeliveryResult
 
 /**
  * Broadcast a reminder/notice to the master's own bridge chats.
@@ -34,17 +28,10 @@ export async function broadcastToChannels(text: string, settings: AppSettings): 
   if (bridge.telegramSendMessage && isActionAllowed(settings, 'telegram', 'send')) {
     const ownerChatIds = parseTelegramChatIdList(settings.ownerTelegramChatIds)
     for (const chatId of ownerChatIds) {
-      try {
-        await bridge.telegramSendMessage({ chatId, text })
-        results.push({ channelId: 'telegram', target: String(chatId), ok: true })
-      } catch (error) {
-        results.push({
-          channelId: 'telegram',
-          target: String(chatId),
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        })
-      }
+      results.push(await deliverToChannel(
+        { channelId: 'telegram', target: chatId },
+        () => bridge.telegramSendMessage!({ chatId, text }),
+      ))
     }
   }
 
@@ -52,17 +39,10 @@ export async function broadcastToChannels(text: string, settings: AppSettings): 
     const allowedChannels = new Set(parseDiscordChannelIdList(settings.discordAllowedChannelIds))
     for (const channelId of listKnownDiscordChannelIds()) {
       if (!allowedChannels.has(channelId)) continue
-      try {
-        await bridge.discordSendMessage({ channelId, text })
-        results.push({ channelId: 'discord', target: channelId, ok: true })
-      } catch (error) {
-        results.push({
-          channelId: 'discord',
-          target: channelId,
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        })
-      }
+      results.push(await deliverToChannel(
+        { channelId: 'discord', target: channelId },
+        () => bridge.discordSendMessage!({ channelId, text }),
+      ))
     }
   }
 
