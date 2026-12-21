@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ts from 'typescript6'
 import { normalizePath, walkFiles } from './lib/audit-framework.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -44,6 +45,7 @@ const LAYER_RULES = [
 function classifyLayer(file) {
   const normalized = normalizePath(file)
   const parts = normalized.split('/')
+  if (parts[0] === 'electron') return 'electron'
   if (parts[0] !== 'src') return 'external'
   return parts[1] ?? 'src-root'
 }
@@ -66,25 +68,15 @@ function resolveSourceImport(root, fromFile, specifier) {
     if (!sourceExists(candidate)) continue
     if (!SOURCE_EXTENSIONS.includes(extname(candidate))) continue
     const rel = normalizePath(relative(root, candidate))
-    return rel.startsWith('src/') ? rel : null
+    return rel.startsWith('src/') || rel.startsWith('electron/') ? rel : null
   }
 
   return null
 }
 
 function readImportSpecifiers(source) {
-  const specifiers = []
-  const patterns = [
-    /\bimport\s+(?:type\s+)?(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g,
-    /\bexport\s+(?:type\s+)?(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g,
-    /\bimport\(\s*['"]([^'"]+)['"]\s*\)/g,
-  ]
-
-  for (const pattern of patterns) {
-    for (const match of source.matchAll(pattern)) specifiers.push(match[1])
-  }
-
-  return specifiers
+  // Include CommonJS preload dependencies without treating comments as edges.
+  return ts.preProcessFile(source, true, true).importedFiles.map((entry) => entry.fileName)
 }
 
 function findLayerRuleViolation(fromLayer, toLayer) {
@@ -94,7 +86,9 @@ function findLayerRuleViolation(fromLayer, toLayer) {
 }
 
 export function buildArchitectureBoundaryReport(root = ROOT) {
-  const files = walkFiles(root, 'src', (file) => /\.(ts|tsx)$/.test(file))
+  const files = ['src', 'electron']
+    .filter((directory) => existsSync(join(root, directory)))
+    .flatMap((directory) => walkFiles(root, directory, (file) => SOURCE_EXTENSIONS.includes(extname(file))))
   const layerViolations = []
   const layerCounts = {}
   let relativeImports = 0
@@ -118,7 +112,10 @@ export function buildArchitectureBoundaryReport(root = ROOT) {
       resolvedImports += 1
 
       const toLayer = classifyLayer(target)
-      const rule = findLayerRuleViolation(fromLayer, toLayer)
+      const crossesProcess = file.startsWith('electron/') !== target.startsWith('electron/')
+      const rule = crossesProcess
+        ? { reason: 'renderer and Electron must share logic through shared/' }
+        : findLayerRuleViolation(fromLayer, toLayer)
       if (rule) {
         layerViolations.push({
           file,
