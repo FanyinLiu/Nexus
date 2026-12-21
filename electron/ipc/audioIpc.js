@@ -1,5 +1,5 @@
 // @ts-check
-import { randomUUID } from 'node:crypto'
+import { buildTranscriptionRequest } from '../services/sttRequest.js'
 import { ipcMain } from 'electron'
 import { SPEECH_IPC_ERROR_CODES } from '../../shared/speechErrorCodes.js'
 import {
@@ -8,8 +8,6 @@ import {
   readJsonSafe,
   extractResponseErrorMessage,
   getVolcengineStatus,
-  buildMultipartBody,
-  createAudioFileName,
   normalizeLanguageCode,
   audioFormatToMimeType,
 } from '../net.js'
@@ -23,9 +21,6 @@ import {
   isDashScopeSpeechOutputProvider,
   isVolcengineSpeechOutputProvider,
   isVolcengineSpeechInputProvider,
-  isOpenAiCompatibleSpeechInputProvider,
-  isZhipuSpeechInputProvider,
-  isXaiSpeechInputProvider,
   isXaiSpeechOutputProvider,
   resolveSpeechOutputBaseUrl,
   resolveSpeechOutputTimeoutMs,
@@ -34,7 +29,6 @@ import {
   toSpeechVoiceOption,
   extractMiniMaxVoiceOptions,
   buildOpenAiCompatibleSpeechRequestPayload,
-  buildXaiSttMultipartParts,
   buildXaiTtsRequestBody,
   synthesizeVolcengineSpeechOutputWithFallback,
   formatVolcengineSpeechOutputCombo,
@@ -55,16 +49,6 @@ import {
   validateAudioTranscriptionPayload,
   validateSpeechVoiceListPayload,
 } from './payloadSchemas.js'
-
-/**
- * @typedef {Object} MultipartPart
- * @property {string} type
- * @property {string} name
- * @property {Buffer} [data]
- * @property {string} [fileName]
- * @property {string} [mimeType]
- * @property {string} [value]
- */
 
 /**
  * @typedef {Object} VolcengineSynthResult
@@ -223,121 +207,9 @@ export function register({ AUDIO_TRANSCRIBE_TIMEOUT_MS, AUDIO_VOICE_LIST_TIMEOUT
       mimeType: payload.mimeType,
     })
 
-    let endpoint
-    let body
-    let headers
-
-    if (isVolcengineSpeechInputProvider(payload.providerId)) {
-      const credentials = parseVolcengineSpeechCredentials(payload.apiKey)
-      if (!credentials.appId || !credentials.accessToken) {
-        throw new Error(mainT('audio.volcengineInputCredentials'))
-      }
-
-      endpoint = `${baseUrl}/recognize/flash`
-      body = JSON.stringify({
-        user: {
-          uid: credentials.appId || 'nexus',
-        },
-        audio: {
-          data: payload.audioBase64,
-        },
-        request: {
-          model_name: payload.model || 'bigmodel',
-        },
-      })
-      headers = {
-        'Content-Type': 'application/json',
-        'X-Api-App-Key': credentials.appId,
-        'X-Api-Access-Key': credentials.accessToken,
-        'X-Api-Resource-Id': 'volc.bigasr.auc_turbo',
-        'X-Api-Request-Id': randomUUID(),
-        'X-Api-Sequence': '-1',
-      }
-    } else {
-      /** @type {MultipartPart[]} */
-      const multipartParts = [
-        {
-          type: 'file',
-          name: 'file',
-          data: Buffer.from(payload.audioBase64, 'base64'),
-          fileName: createAudioFileName(payload.fileName, payload.mimeType),
-          mimeType: payload.mimeType,
-        },
-      ]
-
-      if (payload.providerId === 'elevenlabs-stt') {
-        endpoint = `${baseUrl}/speech-to-text`
-        multipartParts.push({
-          type: 'field',
-          name: 'model_id',
-          value: payload.model || 'scribe_v2',
-        })
-
-        const languageCode = normalizeLanguageCode(payload.language)
-        if (languageCode) {
-          multipartParts.push({
-            type: 'field',
-            name: 'language_code',
-            value: languageCode,
-          })
-        }
-      } else if (isXaiSpeechInputProvider(payload.providerId)) {
-        endpoint = `${baseUrl}/stt`
-        multipartParts.length = 0
-        multipartParts.push(...buildXaiSttMultipartParts({
-          audioBuffer: Buffer.from(payload.audioBase64, 'base64'),
-          fileName: createAudioFileName(payload.fileName, payload.mimeType),
-          mimeType: payload.mimeType,
-          language: payload.language,
-          model: payload.model,
-        }))
-      } else if (isOpenAiCompatibleSpeechInputProvider(payload.providerId)) {
-        endpoint = `${baseUrl}/audio/transcriptions`
-        multipartParts.push({
-          type: 'field',
-          name: 'model',
-          value: payload.model || (payload.providerId === 'openai-stt' || payload.providerId === 'custom-openai-stt' ? 'gpt-transcribe' : 'gpt-4o-mini-transcribe'),
-        })
-
-        const languageCode = normalizeLanguageCode(payload.language)
-        if (languageCode) {
-          multipartParts.push({
-            type: 'field',
-            name: 'language',
-            value: languageCode,
-          })
-        }
-
-        // ZhipuAI hotwords — improves recognition of names, terms, etc.
-        if (isZhipuSpeechInputProvider(payload.providerId) && payload.hotwords) {
-          const hotwordList = String(payload.hotwords)
-            .split(/[,，\n]/)
-            .map((w) => w.trim())
-            .filter(Boolean)
-          if (hotwordList.length > 0) {
-            multipartParts.push({
-              type: 'field',
-              name: 'hotwords',
-              value: JSON.stringify(hotwordList),
-            })
-          }
-        }
-      } else {
-        throw new Error(mainT('audio.inputProviderUnsupported'))
-      }
-
-      const multipart = buildMultipartBody(multipartParts)
-      body = multipart.body
-      headers = {
-        ...buildAuthorizationHeaders(payload.providerId, payload.apiKey),
-        'Content-Type': multipart.contentType,
-        'Content-Length': String(multipart.body.length),
-      }
-    }
-
-    if (payload.providerId === 'glm-asr-local' && headers) {
-      headers = withSidecarAuth(endpoint, headers)
-    }
+    const request = buildTranscriptionRequest(payload, baseUrl)
+    if (!request) throw new Error(mainT('audio.inputProviderUnsupported'))
+    const { endpoint, headers, body } = request
 
     let response
     try {

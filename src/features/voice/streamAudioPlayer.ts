@@ -1,4 +1,4 @@
-import { clamp } from '../../lib/common.ts'
+import { trackSpeechLevel } from './speechLevel.ts'
 import { t } from '../../i18n/runtime.ts'
 import { humanizeVoiceError } from '../../lib/humanizeError.ts'
 import { createLogger } from '../../lib/logger.ts'
@@ -20,6 +20,7 @@ export type StreamAudioChunkSchedule = {
   durationMs: number
 }
 
+const IDLE_RELEASE_MS = 5000
 const DEFAULT_INITIAL_BUFFER_SECONDS = 0.03
 const SCHEDULE_LOOKAHEAD_SECONDS = 0.02
 const CHUNK_TRANSITION_SMOOTH_MS = 2
@@ -33,78 +34,30 @@ function performanceNowMs() {
   return typeof performance !== 'undefined' ? performance.now() : Date.now()
 }
 
-function calculateChunkLevel(samples: Float32Array) {
-  if (!samples.length) {
-    return 0
-  }
-
-  let sum = 0
-  for (let index = 0; index < samples.length; index += 1) {
-    const sample = samples[index] ?? 0
-    sum += sample * sample
-  }
-
-  const rms = Math.sqrt(sum / samples.length)
-  return clamp((rms - 0.01) * 6, 0, 1)
-}
-
-function addStreamStartPreroll(samples: Float32Array, sampleRate: number) {
-  if (!samples.length || !sampleRate || sampleRate <= 0) {
-    return samples
-  }
-
-  const prerollSamples = Math.max(
-    1,
-    Math.floor((sampleRate * STREAM_START_PREROLL_MS) / 1000),
-  )
-  const output = new Float32Array(prerollSamples + samples.length)
-  output.set(samples, prerollSamples)
-
-  const rampSamples = Math.min(
-    Math.floor((sampleRate * STREAM_START_RAMP_MS) / 1000),
-    samples.length,
-  )
-
-  if (rampSamples >= 2) {
-    for (let index = 0; index < rampSamples; index += 1) {
-      const gain = (index + 1) / rampSamples
-      output[prerollSamples + index] *= gain
-    }
-  }
-
-  return output
-}
-
-function smoothChunkBoundary(
-  samples: Float32Array,
+// Write directly into Web Audio's zero-initialized channel. Keep the input
+// untouched so cached clips can play repeatedly without cumulative fading.
+function createSpeechBuffer(
+  context: AudioContext,
+  samples: Float32Array | number[],
   sampleRate: number,
-  previousTailSample: number | null,
-  useStreamStartPreroll: boolean,
+  previous: number | null,
+  first: boolean,
 ) {
-  if (!samples.length || !sampleRate || sampleRate <= 0) {
-    return samples
-  }
-
-  const output = samples.slice()
-
-  const transitionSamples = Math.min(
-    Math.floor((sampleRate * CHUNK_TRANSITION_SMOOTH_MS) / 1000),
-    output.length,
-  )
-
-  if (previousTailSample !== null && transitionSamples >= 2) {
-    for (let index = 0; index < transitionSamples; index += 1) {
-      const mix = (index + 1) / (transitionSamples + 1)
-      output[index] = previousTailSample * (1 - mix) + output[index] * mix
+  const offset = first ? Math.max(1, Math.floor(sampleRate * STREAM_START_PREROLL_MS / 1000)) : 0
+  const buffer = context.createBuffer(1, offset + samples.length, sampleRate)
+  const output = buffer.getChannelData(0)
+  output.set(samples, offset)
+  if (first || previous !== null) {
+    const ms = first ? STREAM_START_RAMP_MS : CHUNK_TRANSITION_SMOOTH_MS
+    const count = Math.min(Math.floor(sampleRate * ms / 1000), samples.length)
+    if (count >= 2) {
+      for (let i = 0; i < count; i++) {
+        const mix = (i + 1) / (first ? count : count + 1)
+        output[offset + i] = (previous ?? 0) * (1 - mix) + output[offset + i] * mix
+      }
     }
-    return output
   }
-
-  if (!useStreamStartPreroll) {
-    return output
-  }
-
-  return addStreamStartPreroll(output, sampleRate)
+  return { buffer, tail: output[output.length - 1] }
 }
 
 export class StreamAudioPlayer {
@@ -113,14 +66,11 @@ export class StreamAudioPlayer {
   private analyser: AnalyserNode | null = null
   private masterGain: GainNode | null = null
   private nextStartTime = 0
-  private started = false
   private stopped = false
-  private pendingSources = 0
   private drainResolvers: Array<() => void> = []
-  private drainTailTimers: number[] = []
+  private idleTimer: number | null = null
   private endTimerId: number | null = null
-  private levelFrameId: number | null = null
-  private playbackEndedNotified = false
+  private stopTracking?: () => void
   private readonly activeSources = new Set<AudioBufferSourceNode>()
   private readonly backchannelSources = new Set<AudioBufferSourceNode>()
   private backchannelGain: GainNode | null = null
@@ -154,27 +104,19 @@ export class StreamAudioPlayer {
     }
 
     try {
-      const context = this.ensureAudioContext()
-      let chunk = samples instanceof Float32Array ? samples : new Float32Array(samples)
-      if (!chunk.length) {
+      if (!samples.length) {
         // Nothing audible to report; callers treat a zero-length chunk as a
         // no-op rather than a played segment.
         return Promise.resolve({ startedAtMs: performanceNowMs(), durationMs: 0 })
       }
 
+      const context = this.ensureAudioContext()
       const sameRateAsPrevious = this.lastQueuedSampleRate === sampleRate
       const isFirstChunk = this.lastQueuedSample === null
-      chunk = smoothChunkBoundary(
-        chunk,
-        sampleRate,
-        sameRateAsPrevious ? this.lastQueuedSample : null,
-        isFirstChunk,
-      )
-      this.lastQueuedSample = chunk[chunk.length - 1] ?? this.lastQueuedSample
+      const { buffer, tail } = createSpeechBuffer(context, samples, sampleRate,
+        sameRateAsPrevious ? this.lastQueuedSample : null, isFirstChunk)
+      this.lastQueuedSample = tail
       this.lastQueuedSampleRate = sampleRate
-
-      const buffer = context.createBuffer(1, chunk.length, sampleRate)
-      buffer.getChannelData(0).set(chunk)
 
       const source = context.createBufferSource()
       source.buffer = buffer
@@ -189,36 +131,34 @@ export class StreamAudioPlayer {
       const startAt = this.nextStartTime > now + SCHEDULE_LOOKAHEAD_SECONDS
         ? this.nextStartTime
         : now + lateChunkDelay
+      source.start(startAt)
+      const starting = !this.hasQueuedChunkInSession
       this.hasQueuedChunkInSession = true
 
       this.nextStartTime = startAt + buffer.duration
-      this.pendingSources += 1
       this.activeSources.add(source)
       this.clearEndTimer()
-      this.startLevelLoop()
-      this.options.onLevel?.(calculateChunkLevel(chunk))
+      if (this.options.onLevel && this.analyser) {
+        this.stopTracking ??= trackSpeechLevel(this.analyser, this.options.onLevel, 0.012, 8)
+      }
 
       source.onended = () => {
         this.activeSources.delete(source)
-        this.pendingSources = Math.max(0, this.pendingSources - 1)
-        if (this.pendingSources === 0) {
+        if (!this.activeSources.size) {
           this.options.onLevel?.(0)
           this.scheduleDrainResolution()
         }
       }
 
-      if (!this.started) {
-        this.started = true
-        this.options.onPlaybackStart?.()
-      }
+      if (starting) this.options.onPlaybackStart?.()
 
-      source.start(startAt)
       void context.resume().catch(() => { log.debug('audio context resume failed', { errorPresent: true }) })
       return Promise.resolve({
         startedAtMs: performanceNowMs() + Math.max(0, startAt - context.currentTime) * 1000,
         durationMs: buffer.duration * 1000,
       })
     } catch (error) {
+      this.scheduleIdleRelease(true)
       const message = humanizeVoiceError(error, { category: 'playback' })
       this.options.onPlaybackError?.(message)
       return Promise.reject(new Error(message))
@@ -242,25 +182,26 @@ export class StreamAudioPlayer {
     }
 
     try {
+      if (!samples.length) return 0
       const context = this.ensureAudioContext()
-      const chunk = samples instanceof Float32Array ? samples : new Float32Array(samples)
-      if (!chunk.length) return 0
 
-      const buffer = context.createBuffer(1, chunk.length, sampleRate)
-      buffer.getChannelData(0).set(chunk)
+      const buffer = context.createBuffer(1, samples.length, sampleRate)
+      buffer.getChannelData(0).set(samples)
 
       const source = context.createBufferSource()
       source.buffer = buffer
       source.connect(this.ensureBackchannelGain())
 
+      source.start(context.currentTime + 0.005)
       this.backchannelSources.add(source)
       source.onended = () => {
         this.backchannelSources.delete(source)
+        this.scheduleIdleRelease()
       }
-      source.start(context.currentTime + 0.005)
       void context.resume().catch(() => { log.debug('audio context resume failed', { errorPresent: true }) })
       return buffer.duration * 1000
     } catch {
+      this.scheduleIdleRelease(true)
       // A backchannel is best-effort; a failed acknowledgement must never
       // surface as a playback error or stop the user's turn.
       log.debug('backchannel playback failed', { errorPresent: true })
@@ -268,28 +209,10 @@ export class StreamAudioPlayer {
     }
   }
 
-  waitForDrain() {
-    if (this.stopped) {
-      return Promise.resolve()
-    }
-
-    if (this.started && this.pendingSources === 0) {
-      // All AudioBufferSourceNode.onended callbacks have fired, but there may still be
-      // audio in the output pipeline. Add a small buffer to avoid cutting off the tail.
-      const DRAIN_TAIL_MS = 30
-      return new Promise<void>((resolve) => {
-        // Track the timer so stopAndClear can cancel it. Without this,
-        // a stop during the drain tail would still resolve waitForDrain
-        // late (the resolve is harmless, but the resolved promise then
-        // races against the now-stopped pipeline state).
-        const id = window.setTimeout(resolve, DRAIN_TAIL_MS)
-        this.drainTailTimers.push(id)
-      })
-    }
-
-    return new Promise<void>((resolve) => {
-      this.drainResolvers.push(resolve)
-    })
+  waitForDrain(): Promise<void> {
+    if (!this.hasQueuedChunkInSession) return Promise.resolve()
+    // The last source already schedules a shared output tail, cancelled on new audio.
+    return new Promise(resolve => this.drainResolvers.push(resolve))
   }
 
   stopAndClear() {
@@ -299,18 +222,14 @@ export class StreamAudioPlayer {
 
     this.stopped = true
     this.nextStartTime = 0
-    this.pendingSources = 0
     this.lastQueuedSample = null
     this.lastQueuedSampleRate = null
     this.hasQueuedChunkInSession = false
     this.clearEndTimer()
     this.stopLevelLoop()
     this.options.onLevel?.(0)
-    // Cancel any pending drain-tail timers and resolve their promises
-    // immediately, so callers awaiting waitForDrain don't hang for the
-    // 30ms tail when the pipeline was already stopped.
-    for (const id of this.drainTailTimers) window.clearTimeout(id)
-    this.drainTailTimers.length = 0
+    if (this.idleTimer !== null) window.clearTimeout(this.idleTimer)
+    this.idleTimer = null
     this.resolveDrainResolvers()
 
     const sources = Array.from(this.activeSources)
@@ -337,6 +256,19 @@ export class StreamAudioPlayer {
       }
     })
 
+    this.releaseContext()
+  }
+
+  private scheduleIdleRelease(immediate = false) {
+    if (!this.audioContext || this.stopped || this.hasQueuedChunkInSession || this.backchannelSources.size || this.idleTimer !== null) return
+    if (immediate) return this.releaseContext()
+    this.idleTimer = window.setTimeout(() => {
+      this.idleTimer = null
+      this.releaseContext()
+    }, IDLE_RELEASE_MS)
+  }
+
+  private releaseContext() {
     try { this.keepaliveOsc?.stop() } catch { /* silent-catch-ok: keepalive oscillator teardown is best-effort */ }
     this.keepaliveOsc = null
 
@@ -357,11 +289,15 @@ export class StreamAudioPlayer {
   }
 
   private ensureAudioContext() {
+    if (this.idleTimer !== null) window.clearTimeout(this.idleTimer)
+    this.idleTimer = null
     if (this.audioContext && this.masterGain && this.analyser) {
       return this.audioContext
     }
 
+    if (this.audioContext) this.releaseContext()
     const context = new AudioContext()
+    this.audioContext = context
     const analyser = context.createAnalyser()
     analyser.fftSize = 512
     analyser.smoothingTimeConstant = 0.22
@@ -381,7 +317,6 @@ export class StreamAudioPlayer {
     osc.start()
     this.keepaliveOsc = osc
 
-    this.audioContext = context
     this.analyser = analyser
     this.masterGain = masterGain
     this.nextStartTime = 0
@@ -420,12 +355,10 @@ export class StreamAudioPlayer {
     // earns the initial "thinking beat" again.
     this.hasQueuedChunkInSession = false
     this.resolveDrainResolvers()
-    if (this.started && !this.playbackEndedNotified) {
-      this.playbackEndedNotified = true
-      this.options.onPlaybackEnd?.()
-    }
     this.stopLevelLoop()
+    this.scheduleIdleRelease()
     this.options.onLevel?.(0)
+    this.options.onPlaybackEnd?.()
   }
 
   private resolveDrainResolvers() {
@@ -438,41 +371,10 @@ export class StreamAudioPlayer {
       window.clearTimeout(this.endTimerId)
       this.endTimerId = null
     }
-    this.playbackEndedNotified = false
-  }
-
-  private startLevelLoop() {
-    if (this.levelFrameId !== null || !this.analyser) {
-      return
-    }
-
-    const analyser = this.analyser
-    const dataArray = new Uint8Array(analyser.fftSize)
-
-    const tick = () => {
-      if (!this.analyser || this.levelFrameId === null) {
-        return
-      }
-
-      analyser.getByteTimeDomainData(dataArray)
-      let sum = 0
-      for (const value of dataArray) {
-        const normalized = (value - 128) / 128
-        sum += normalized * normalized
-      }
-
-      const rms = Math.sqrt(sum / dataArray.length)
-      this.options.onLevel?.(clamp((rms - 0.012) * 8, 0, 1))
-      this.levelFrameId = window.requestAnimationFrame(tick)
-    }
-
-    this.levelFrameId = window.requestAnimationFrame(tick)
   }
 
   private stopLevelLoop() {
-    if (this.levelFrameId !== null) {
-      window.cancelAnimationFrame(this.levelFrameId)
-      this.levelFrameId = null
-    }
+    this.stopTracking?.()
+    this.stopTracking = undefined
   }
 }

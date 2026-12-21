@@ -1,3 +1,4 @@
+import { stopStreamingCapture } from './streamingCapture.ts'
 import type { MutableRefObject, RefObject } from 'react'
 import {
   isParaformerSpeechInputProvider,
@@ -8,6 +9,7 @@ import { resolveMissingSenseVoiceSpeechInput } from '../../features/voice/senseV
 import { voiceDebug } from '../../features/voice/voiceDebugLog.ts'
 import { createLogger } from '../../lib/logger.ts'
 import {
+  cancelVoiceCaptureIfUnopened,
   pendingVoiceCaptureAttempt,
   releaseVoiceCaptureWithoutMicrophone,
   withVoiceCaptureAttempt,
@@ -357,6 +359,7 @@ export function startVoiceConversationEntrypoint(
 export function stopVoiceConversationEntrypoint(
   params: StopVoiceConversationEntrypointOptions,
 ) {
+  cancelVoiceCaptureIfUnopened()
   const wasContinuousVoiceActive = params.continuousVoiceActiveRef.current
 
   params.clearPendingVoiceRestart()
@@ -367,14 +370,11 @@ export function stopVoiceConversationEntrypoint(
   params.recognitionRef.current?.abort()
   params.recognitionRef.current = null
   params.clearParaformerConversationState()
-  params.paraformerSessionRef.current?.abort()
-  params.paraformerSessionRef.current = null
+  stopStreamingCapture(params.paraformerSessionRef)
   params.clearSenseVoiceConversationState()
-  params.sensevoiceSessionRef.current?.abort()
-  params.sensevoiceSessionRef.current = null
+  stopStreamingCapture(params.sensevoiceSessionRef)
   params.clearTencentConversationState()
-  params.tencentAsrSessionRef.current?.abort()
-  params.tencentAsrSessionRef.current = null
+  stopStreamingCapture(params.tencentAsrSessionRef)
   params.stopApiRecording(true)
   void params.stopVadListening(true)
   params.interruptSpeechOutput()

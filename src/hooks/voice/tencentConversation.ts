@@ -92,10 +92,11 @@ export async function startTencentConversation(
     presetSilenceMs: SHERPA_STREAM_SILENCE_FINISH_MS,
     initialLastSpeechAt: () => performance.now(),
     partialTranscript: () => latestText,
-    isTurnEndFinalizing: (run) => run.isFinalizing() || !run.isCurrentSession(),
     buildStateExtras: () => ({ partialCount: 0 }),
 
     startSession: (run, handlers) => startTencentAsrStream(credentials!, {
+      signal: handlers.signal,
+      returnAudio: false,
       onActivity: handlers.onActivity,
       onPartial: (text) => {
         if (!run.isCurrentSession() || run.isFinalizing()) return
@@ -164,13 +165,7 @@ export async function startTencentConversation(
       hints: { transcriptHint: latestText, traceSuffix: ' (max duration reached)' },
     }),
 
-    cleanupOnError: (session) => {
-      // Prefer the local session handle — the ref may not have been
-      // assigned yet when startTencentAsrStream threw.
-      session?.abort()
-      params.tencentAsrSessionRef.current?.abort()
-      params.tencentAsrSessionRef.current = null
-    },
+
   }
 
   await runStreamingAsrConversation(params, adapter)

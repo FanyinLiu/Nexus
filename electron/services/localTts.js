@@ -9,43 +9,30 @@
  */
 
 import path from 'node:path'
-import fs from 'node:fs'
-import { createRequire } from 'node:module'
+import { getSherpa, speechIdleTimer } from './speechDependencies.js'
 import { mainT } from '../mainMessages.js'
-import { findModelDir } from './modelPaths.js'
-
-const require = createRequire(import.meta.url)
-
-let sherpa = null
-try {
-  sherpa = require('sherpa-onnx-node')
-} catch {
-  console.warn('[LocalTTS] sherpa-onnx-node is not installed or failed to load.')
-}
+import { findModelDir, isModelFile } from './modelPaths.js'
 
 const LOCAL_TTS_MODEL_DIR = 'vits-melo-tts-zh_en'
 
-let _tts = null
-let _ttsModelDir = null
-/** @type {Promise<unknown>|null} */
-let _creating = null
+let cached = null
+let users = 0
+const idle = speechIdleTimer(() => { cached = null })
 
 async function getTts() {
+  const dir = findModelDir(LOCAL_TTS_MODEL_DIR, ['model.onnx', 'lexicon.txt', 'tokens.txt'])
+  if (!dir) throw new Error(mainT('localTts.modelNotInstalled'))
+  const sherpa = getSherpa()
   if (!sherpa?.OfflineTts) {
     throw new Error(mainT('localTts.missingComponent'))
   }
-  const dir = findModelDir(LOCAL_TTS_MODEL_DIR)
-  if (!dir || !fs.existsSync(path.join(dir, 'model.onnx'))) {
-    throw new Error(mainT('localTts.modelNotInstalled'))
-  }
-  if (_tts && _ttsModelDir === dir) return _tts
-  if (_creating) return _creating
+  if (cached?.dir === dir) return cached.ready
 
   // Chinese text-normalization rule FSTs ship with the model; include the
   // ones that exist so numbers/dates read naturally.
   const ruleFsts = ['date.fst', 'number.fst', 'phone.fst', 'new_heteronym.fst']
     .map((name) => path.join(dir, name))
-    .filter((p) => fs.existsSync(p))
+    .filter(isModelFile)
     .join(',')
 
   const config = {
@@ -64,18 +51,14 @@ async function getTts() {
     ...(ruleFsts ? { ruleFsts } : {}),
   }
 
-  _creating = sherpa.OfflineTts.createAsync(config)
-    .then((tts) => {
-      _tts = tts
-      _ttsModelDir = dir
-      _creating = null
-      return tts
-    })
-    .catch((error) => {
-      _creating = null
-      throw error
-    })
-  return _creating
+  const ready = sherpa.OfflineTts.createAsync(config)
+  cached = { dir, ready }
+  try {
+    return await ready
+  } catch (error) {
+    if (cached?.ready === ready) cached = null
+    throw error
+  }
 }
 
 /**
@@ -84,8 +67,15 @@ async function getTts() {
  * @returns {Promise<{ samples: Float32Array, sampleRate: number }>}
  */
 export async function synthesizeLocalTts(text, options = {}) {
-  const tts = await getTts()
-  const speed = Math.min(Math.max(Number(options.speed) || 1, 0.5), 2)
-  const audio = await tts.generateAsync({ text, sid: 0, speed })
-  return { samples: audio.samples, sampleRate: audio.sampleRate ?? tts.sampleRate }
+  idle.cancel()
+  users++
+  try {
+    const tts = await getTts()
+    const speed = Math.min(Math.max(Number(options.speed) || 1, 0.5), 2)
+    const audio = await tts.generateAsync({ text, sid: 0, speed })
+    return { samples: audio.samples, sampleRate: audio.sampleRate ?? tts.sampleRate }
+  } finally {
+    users--
+    if (!users && cached) idle.schedule()
+  }
 }

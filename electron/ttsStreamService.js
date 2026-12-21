@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { randomUUID } from 'node:crypto'
 import { SPEECH_IPC_ERROR_CODES } from '../shared/speechErrorCodes.js'
-import { decodePcm16LeBufferToFloat32, enhanceSpeechSamples } from './audioPostprocess.js'
+import { decodePcm16LeBufferToFloat32, prepareSpeechInPlace } from './audioPostprocess.js'
 import { getRedactedErrorMessage } from './services/errorRedaction.js'
 import { computeTtsStageDurations, createTtsTimingMarks } from './services/ttsStreamTiming.js'
 import { createSpeechGainStage } from './services/speechGainStage.js'
@@ -14,14 +14,6 @@ const DEFAULT_PCM_SAMPLE_RATE = 24000
 
 function formatStreamTextLogMeta(text) {
   return `chars=${String(text ?? '').length}`
-}
-
-function chunkSamples(samples, chunkSize = STREAM_CHUNK_SIZE) {
-  const chunks = []
-  for (let offset = 0; offset < samples.length; offset += chunkSize) {
-    chunks.push(samples.slice(offset, offset + chunkSize))
-  }
-  return chunks
 }
 
 function emitSampleChunk(session, samples, sampleRate, text, isFinal = false, segmentIndex = 0) {
@@ -149,29 +141,6 @@ function buildSentenceProgress(text, sampleCount, sampleRate) {
   }))
 }
 
-function takeBufferedSamples(bufferedChunks, sampleCount) {
-  const output = new Float32Array(sampleCount)
-  let offset = 0
-
-  while (offset < sampleCount && bufferedChunks.length) {
-    const chunk = bufferedChunks[0]
-    const remaining = sampleCount - offset
-
-    if (chunk.length <= remaining) {
-      output.set(chunk, offset)
-      offset += chunk.length
-      bufferedChunks.shift()
-      continue
-    }
-
-    output.set(chunk.subarray(0, remaining), offset)
-    bufferedChunks[0] = chunk.subarray(remaining)
-    offset += remaining
-  }
-
-  return output
-}
-
 function decodeWav(buffer) {
   const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
   let offset = 12
@@ -290,21 +259,40 @@ function applySegmentStyle(payload, style) {
   }
 }
 
-function buildLeadInOptions(session, options = {}) {
-  // Only the very first segment gets prepended silence + fade-in to avoid a
-  // click at playback start. Subsequent segments pass through raw so the
-  // sentence flows without audible attenuation at every punctuation boundary.
-  //
-  // Fade-out is disabled unconditionally — we don't know which segment is the
-  // terminal one until finish() runs, and applying a 6 ms fade to every mid-
-  // utterance segment end stacks into audible word swallow.
-  const isFirstSegment = !session.hasEmittedAudio
-  return {
-    prependSilenceMs: isFirstSegment ? 18 : 0,
-    fadeInMs: isFirstSegment ? 12 : 0,
-    fadeOutMs: Number.isFinite(options.fadeOutMs) ? options.fadeOutMs : 0,
-    normalizePeak: options.normalizePeak !== false,
+// Both whole clips and PCM streams use one bounded staging block. Electron
+// serializes the backing store, so send only tightly sized arrays.
+function createChunkWriter(session, sampleRate, text, segmentIndex, streaming) {
+  let partial = null
+  let used = 0
+  let emitted = 0
+
+  function flush(final = false) {
+    if (!used) return
+    const chunk = used === STREAM_CHUNK_SIZE ? partial : partial.slice(0, used)
+    partial = null
+    emitted += used
+    used = 0
+    emitSampleChunk(session, chunk, sampleRate, text, final, segmentIndex)
   }
+
+  function push(samples) {
+    if (!samples.length || session.closed) return
+    // Negative offsets reserve silent samples in the zero-filled block.
+    let i = emitted || used ? 0 : -prepareSpeechInPlace(samples, sampleRate, !session.hasEmittedAudio, streaming)
+    while (i < samples.length && !session.closed) {
+      partial ??= new Float32Array(STREAM_CHUNK_SIZE)
+      const count = Math.min(STREAM_CHUNK_SIZE - used, samples.length - i)
+      const start = Math.max(0, i)
+      if (i + count > start) partial.set(samples.subarray(start, i + count), used + start - i)
+      i += count
+      used += count
+      if (used === STREAM_CHUNK_SIZE) flush(!streaming && i === samples.length)
+    }
+    if (!streaming) flush(true)
+    else if (!emitted && used >= INITIAL_STREAM_CHUNK_SIZE) flush()
+  }
+
+  return { push, finish() { flush(); return emitted } }
 }
 
 export function createTtsStreamService({ synthesizeRemote, warmupRemote }) {
@@ -339,13 +327,6 @@ export function createTtsStreamService({ synthesizeRemote, warmupRemote }) {
     }
   }
 
-  function emitSamples(session, samples, sampleRate, text, segmentIndex) {
-    const chunks = chunkSamples(samples)
-    chunks.forEach((chunk, index) => {
-      emitSampleChunk(session, chunk, sampleRate, text, index === chunks.length - 1, segmentIndex)
-    })
-  }
-
   async function emitStreamedPcmResult(session, text, result, segmentIndex) {
     const sampleRate = result.pcmSampleRate || DEFAULT_PCM_SAMPLE_RATE
     // The local Qwen3 stream cannot carry a rate, so its speaking tempo is
@@ -360,11 +341,8 @@ export function createTtsStreamService({ synthesizeRemote, warmupRemote }) {
       ? createSpeechGainStage({ sampleRate })
       : null
     let residual = Buffer.alloc(0)
-    const bufferedChunks = []
-    let bufferedSampleCount = 0
+    const writer = createChunkWriter(session, sampleRate, text, segmentIndex, true)
     let emittedSampleCount = 0
-    let emittedChunkInThisPass = false
-    let preparedLeadInForThisPass = false
 
     await new Promise((resolve) => {
       const stream = result.pcmStream
@@ -374,52 +352,6 @@ export function createTtsStreamService({ synthesizeRemote, warmupRemote }) {
       // segment lands — the stream fires `end` immediately without `data`,
       // and the renderer ends up silently 'finishing without playback'.
       let streamYieldedData = false
-
-      const flushBufferedSamples = (force = false) => {
-        while (bufferedSampleCount > 0) {
-          const minimumSamples = emittedChunkInThisPass
-            ? STREAM_CHUNK_SIZE
-            : INITIAL_STREAM_CHUNK_SIZE
-          if (!force && bufferedSampleCount < minimumSamples) {
-            return
-          }
-
-          const emitCount = force
-            ? bufferedSampleCount
-            : Math.min(bufferedSampleCount, STREAM_CHUNK_SIZE)
-          const emittedSamples = takeBufferedSamples(bufferedChunks, emitCount)
-          bufferedSampleCount -= emittedSamples.length
-          emittedChunkInThisPass = true
-          emittedSampleCount += emittedSamples.length
-          emitSampleChunk(session, emittedSamples, sampleRate, text, false, segmentIndex)
-        }
-      }
-
-      const bufferSamples = (samples) => {
-        if (!samples.length) {
-          return
-        }
-
-        const nextSamples = preparedLeadInForThisPass
-          ? samples
-          : enhanceSpeechSamples(
-              samples,
-              sampleRate,
-              {
-                ...buildLeadInOptions(session, { fadeOutMs: 0, normalizePeak: false }),
-                fadeOutMs: 0,
-                normalizePeak: false,
-              },
-            )
-
-        if (!preparedLeadInForThisPass) {
-          preparedLeadInForThisPass = true
-        }
-
-        bufferedChunks.push(nextSamples)
-        bufferedSampleCount += nextSamples.length
-        flushBufferedSamples(false)
-      }
 
       stream.on('data', (chunk) => {
         if (session.closed) {
@@ -442,34 +374,25 @@ export function createTtsStreamService({ synthesizeRemote, warmupRemote }) {
           const stretched = stretcher ? stretcher.push(samples) : samples
           // Lead-in/peak shaping runs on the stretched timeline so its
           // millisecond values mean playback milliseconds.
-          bufferSamples(gainStage ? gainStage.process(stretched) : stretched)
+          writer.push(gainStage ? gainStage.process(stretched) : stretched)
         }
         residual = usableLength < merged.length ? merged.slice(usableLength) : Buffer.alloc(0)
       })
 
       stream.on('end', () => {
-        if (residual.length >= 2) {
-          const usableLength = residual.length - (residual.length % 2)
-          if (usableLength > 0) {
-            const samples = decodePcm16LeBufferToFloat32(residual.slice(0, usableLength))
-            gainStage?.pushReference(samples)
-            const stretched = stretcher ? stretcher.push(samples) : samples
-            bufferSamples(gainStage ? gainStage.process(stretched) : stretched)
-          }
-        }
         // Drain the overlap-add residue plus the un-stretched remainder, so
         // the last words are not swallowed when the stream ends.
         if (stretcher) {
           const tail = stretcher.flush()
-          if (tail.length) bufferSamples(gainStage ? gainStage.process(tail) : tail)
+          if (tail.length) writer.push(gainStage ? gainStage.process(tail) : tail)
         }
         // ...and the limiter's look-ahead delay, which still holds the very
         // last milliseconds of the reply.
         if (gainStage) {
           const tail = gainStage.flush()
-          if (tail.length) bufferSamples(tail)
+          if (tail.length) writer.push(tail)
         }
-        flushBufferedSamples(true)
+        emittedSampleCount = writer.finish()
 
         if (!streamYieldedData && !session.closed) {
           // Empty PCM stream — surface it as an explicit error so the
@@ -577,13 +500,7 @@ export function createTtsStreamService({ synthesizeRemote, warmupRemote }) {
       decoded.sampleRate > 0 ? (decoded.samples.length / decoded.sampleRate) * 1000 : 0,
       buildSentenceProgress(text, decoded.samples.length, decoded.sampleRate),
     )
-    emitSamples(
-      session,
-      enhanceSpeechSamples(decoded.samples, decoded.sampleRate, buildLeadInOptions(session)),
-      decoded.sampleRate,
-      text,
-      segmentIndex,
-    )
+    createChunkWriter(session, decoded.sampleRate, text, segmentIndex, false).push(decoded.samples)
   }
 
   async function warmupRemoteSession(session) {

@@ -1,3 +1,4 @@
+import { createMonoWav } from '../../../shared/monoWav.js'
 import type { VadSensitivity } from '../../types'
 import { requestVoiceInputStream } from '../voice/runtimeSupport.ts'
 import { createLogger } from '../../lib/logger.ts'
@@ -5,7 +6,6 @@ import { createLogger } from '../../lib/logger.ts'
 const log = createLogger('voice.vad')
 
 type VadModule = typeof import('@ricky0123/vad-web')
-type MicVadInstance = Awaited<ReturnType<VadModule['MicVAD']['new']>>
 
 // ── VAD speech probability shared state ─────────────────────────────────────
 const VAD_GATE_THRESHOLD = 0.3
@@ -128,66 +128,76 @@ export async function createVoiceActivityDetector(
 ): Promise<VoiceActivityDetector> {
   const preset = VAD_PRESETS[sensitivity]
   const sharedStream = options.sharedStream ?? null
-  const createDetector = async (processorType: 'auto' | 'ScriptProcessor'): Promise<MicVadInstance> => {
+  let closing: Promise<void> | undefined
+  let owned: MediaStream | undefined
+  const stopTracks = () => {
+    owned?.getTracks().forEach(track => track.stop())
+    owned = undefined
+  }
+  const acquire = async () => {
+    if (closing) throw new Error('VAD already disposed')
+    if (owned?.active) return owned
+    // Cloned tracks can be stopped independently of the wake word source.
+    owned = sharedStream?.clone() ?? (await requestVoiceInputStream({ purpose: 'vad' })).stream
+    if (closing) {
+      stopTracks()
+      throw new Error('VAD already disposed')
+    }
+    return owned
+  }
+  const createDetector = async (processorType: 'auto' | 'ScriptProcessor'): Promise<VoiceActivityDetector> => {
     const { MicVAD } = options.vadModule ?? await getVadModule()
 
-    return MicVAD.new({
-      model: 'v5',
-      startOnLoad: false,
-      processorType,
-      positiveSpeechThreshold: preset.positiveSpeechThreshold,
-      negativeSpeechThreshold: preset.negativeSpeechThreshold,
-      redemptionMs: options.maxSilenceMs ?? preset.redemptionMs,
-      preSpeechPadMs: preset.preSpeechPadMs,
-      minSpeechMs: preset.minSpeechMs,
-      submitUserSpeechOnPause: true,
-      baseAssetPath: resolvePublicAssetPath('vendor/vad/'),
-      onnxWASMBasePath: resolvePublicAssetPath('vendor/ort/'),
-      getStream: async () => {
-        if (sharedStream) {
-          // Clone the wake word's mic stream instead of calling getUserMedia
-          // again. Both the wake word KWS feed and VAD end up reading from
-          // the same underlying Windows capture, so there is no race on
-          // WASAPI releasing / re-grabbing the device — the kind of race
-          // that caused VAD to get silent audio after a getUserMedia retry.
-          return sharedStream.clone()
-        }
-        const { stream } = await requestVoiceInputStream({ purpose: 'vad' })
-        return stream
-      },
-      pauseStream: async (stream: MediaStream) => {
-        // When we own the stream, stop its tracks. When the stream is a clone
-        // of the shared wake word capture, don't stop the underlying tracks —
-        // that would also kill the wake word listener. Disconnecting the
-        // MediaStreamAudioSourceNode inside vad-web's destroy is already
-        // enough to detach us from the pipeline.
-        if (!sharedStream) {
-          stream.getTracks().forEach((track) => track.stop())
-        }
-      },
-      resumeStream: async (stream: MediaStream) => {
-        if (stream.active) {
-          return stream
-        }
-        if (sharedStream) {
-          return sharedStream.clone()
-        }
-
-        const { stream: nextStream } = await requestVoiceInputStream({ purpose: 'vad' })
-        return nextStream
-      },
-      onSpeechStart: () => callbacks.onSpeechStart?.(),
-      onSpeechRealStart: () => callbacks.onSpeechRealStart?.(),
-      onSpeechEnd: (audio) => callbacks.onSpeechEnd(audio),
-      onVADMisfire: () => callbacks.onMisfire?.(),
-      onFrameProcessed: (probabilities) => {
-        _lastVadProb = probabilities.isSpeech
-        if (_lastVadProb >= VAD_GATE_THRESHOLD) _lastSpeechTs = Date.now()
-        callbacks.onFrameProcessed?.(probabilities.isSpeech)
-      },
-    })
+    // A worklet can fail after capture starts but before MicVAD has enough
+    // initialized nodes to run destroy(). Keep independent cleanup handles.
+    const audioContext = typeof AudioContext === 'undefined' ? undefined : new AudioContext()
+    const release = async () => {
+      stopTracks()
+      await audioContext?.close().catch(() => log.debug('VAD context close failed', { errorPresent: true }))
+    }
+    try {
+      const mic = await MicVAD.new({
+        audioContext,
+        model: 'v5',
+        startOnLoad: false,
+        processorType,
+        positiveSpeechThreshold: preset.positiveSpeechThreshold,
+        negativeSpeechThreshold: preset.negativeSpeechThreshold,
+        redemptionMs: options.maxSilenceMs ?? preset.redemptionMs,
+        preSpeechPadMs: preset.preSpeechPadMs,
+        minSpeechMs: preset.minSpeechMs,
+        submitUserSpeechOnPause: true,
+        baseAssetPath: resolvePublicAssetPath('vendor/vad/'),
+        onnxWASMBasePath: resolvePublicAssetPath('vendor/ort/'),
+        getStream: acquire,
+        pauseStream: async () => stopTracks(),
+        resumeStream: acquire,
+        onSpeechStart: () => callbacks.onSpeechStart?.(),
+        onSpeechRealStart: () => callbacks.onSpeechRealStart?.(),
+        onSpeechEnd: (audio) => callbacks.onSpeechEnd(audio),
+        onVADMisfire: () => callbacks.onMisfire?.(),
+        onFrameProcessed: (probabilities) => {
+          _lastVadProb = probabilities.isSpeech
+          if (_lastVadProb >= VAD_GATE_THRESHOLD) _lastSpeechTs = Date.now()
+          callbacks.onFrameProcessed?.(probabilities.isSpeech)
+        },
+      })
+      let disposed = false
+      return {
+        start: () => mic.start(),
+        pause: () => mic.pause(),
+        destroy: async () => {
+          if (disposed) return
+          disposed = true
+          try { await mic.destroy() } finally { await release() }
+        },
+      }
+    } catch (error) {
+      await release()
+      throw error
+    }
   }
-  let detector: MicVadInstance
+  let detector: VoiceActivityDetector
   let fallbackAttempted = false
 
   try {
@@ -204,7 +214,7 @@ export async function createVoiceActivityDetector(
 
   let startInFlight: Promise<void> | null = null
 
-  const disposeFailedDetector = async (failedDetector: MicVadInstance) => {
+  const disposeFailedDetector = async (failedDetector: VoiceActivityDetector) => {
     try {
       await failedDetector.pause()
     } catch (error) {
@@ -224,7 +234,7 @@ export async function createVoiceActivityDetector(
     try {
       await startingDetector.start()
     } catch (error) {
-      if (fallbackAttempted || !shouldFallbackToScriptProcessor(error)) {
+      if (closing || fallbackAttempted || !shouldFallbackToScriptProcessor(error)) {
         throw error
       }
 
@@ -232,13 +242,16 @@ export async function createVoiceActivityDetector(
       console.warn('[Voice] AudioWorklet VAD unavailable, retrying with ScriptProcessor', error)
       await disposeFailedDetector(startingDetector)
 
+      if (closing) throw error
       const fallbackDetector = await createDetector('ScriptProcessor')
       detector = fallbackDetector
+      if (closing) throw error
       await fallbackDetector.start()
     }
   }
 
   const start = () => {
+    if (closing) return Promise.reject(new Error('VAD already disposed'))
     if (startInFlight) {
       return startInFlight
     }
@@ -274,16 +287,11 @@ export async function createVoiceActivityDetector(
       const currentDetector = await detectorAfterPendingStart()
       await currentDetector.pause()
     },
-    destroy: async () => {
-      const currentDetector = await detectorAfterPendingStart()
-      await currentDetector.destroy()
+    destroy: () => {
+      closing ??= detectorAfterPendingStart().then(current => current.destroy())
+      stopTracks()
+      return closing
     },
-  }
-}
-
-function writeAscii(view: DataView, offset: number, value: string) {
-  for (let index = 0; index < value.length; index += 1) {
-    view.setUint8(offset + index, value.charCodeAt(index))
   }
 }
 
@@ -293,29 +301,10 @@ function toPcm16Sample(value: number) {
 }
 
 export function encodeVadAudioToWavBlob(audio: Float32Array, sampleRate = 16_000) {
-  const blockAlign = 2
-  const byteRate = sampleRate * blockAlign
-  const dataSize = audio.length * blockAlign
-  const buffer = new ArrayBuffer(44 + dataSize)
-  const view = new DataView(buffer)
-
-  writeAscii(view, 0, 'RIFF')
-  view.setUint32(4, 36 + dataSize, true)
-  writeAscii(view, 8, 'WAVE')
-  writeAscii(view, 12, 'fmt ')
-  view.setUint32(16, 16, true)
-  view.setUint16(20, 1, true)
-  view.setUint16(22, 1, true)
-  view.setUint32(24, sampleRate, true)
-  view.setUint32(28, byteRate, true)
-  view.setUint16(32, blockAlign, true)
-  view.setUint16(34, 16, true)
-  writeAscii(view, 36, 'data')
-  view.setUint32(40, dataSize, true)
-
+  const view = createMonoWav(audio.length, sampleRate)
   for (let index = 0; index < audio.length; index += 1) {
-    view.setInt16(44 + index * blockAlign, toPcm16Sample(audio[index]), true)
+    view.setInt16(index * 2, toPcm16Sample(audio[index]), true)
   }
 
-  return new Blob([buffer], { type: 'audio/wav' })
+  return new Blob([view.buffer], { type: 'audio/wav' })
 }

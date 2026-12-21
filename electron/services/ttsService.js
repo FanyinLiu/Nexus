@@ -283,6 +283,30 @@ async function synthesizeRemoteTts(sessionPayload, text, signal) {
     }
   }
 
+  async function postSpeech(endpoint, body, { pcmSampleRate, accept, allowPrivateNetwork } = {}) {
+    const headers = {
+      ...(accept ? { Accept: accept } : {}),
+      'Content-Type': 'application/json',
+      ...buildAuthorizationHeaders(payload.providerId, payload.apiKey),
+    }
+    const response = await performNetworkRequestWithRetry(endpoint, {
+      ...(allowPrivateNetwork ? { allowPrivateNetwork } : {}),
+      method: 'POST',
+      headers: isOmniVoiceSpeechOutputProvider(payload.providerId) ? withSidecarAuth(endpoint, headers) : headers,
+      body: JSON.stringify(body),
+      timeoutMs: synthTimeoutMs,
+      timeoutMessage: synthTimeoutMessage,
+      signal,
+      onRetry: logTtsRetry,
+    })
+    if (!response.ok) {
+      throw new Error(await extractResponseErrorMessage(response, mainT('audio.speechStatus', { status: response.status })))
+    }
+    if (!pcmSampleRate) return readJsonSafe(response)
+    const pcmBuffer = await readResponseBufferWithLimit(response, { label: mainT('tts.audioLabel') })
+    return { pcmBuffer, pcmSampleRate }
+  }
+
   // OpenAI-compatible: request raw PCM for streaming
   if (isOpenAiCompatibleSpeechOutputProvider(payload.providerId)) {
     const endpoint = `${baseUrl}/audio/speech`
@@ -300,32 +324,7 @@ async function synthesizeRemoteTts(sessionPayload, text, signal) {
     if (isOmniVoiceSpeechOutputProvider(payload.providerId)) {
       openAiPayload.seed = resolveOmniVoiceSeed(payload.characterId, openAiPayload.voice)
     }
-    const requestBody = JSON.stringify(openAiPayload)
-    const baseHeaders = {
-      'Content-Type': 'application/json',
-      ...buildAuthorizationHeaders(payload.providerId, payload.apiKey),
-    }
-    const headers = isOmniVoiceSpeechOutputProvider(payload.providerId)
-      ? withSidecarAuth(endpoint, baseHeaders)
-      : baseHeaders
-
-    const response = await performNetworkRequestWithRetry(endpoint, {
-      allowPrivateNetwork: true,
-      method: 'POST',
-      headers,
-      body: requestBody,
-      timeoutMs: synthTimeoutMs,
-      timeoutMessage: synthTimeoutMessage,
-      signal,
-      onRetry: logTtsRetry,
-    })
-
-    if (!response.ok) {
-      throw new Error(await extractResponseErrorMessage(response, mainT('audio.speechStatus', { status: response.status })))
-    }
-
-    const pcmBuffer = await readResponseBufferWithLimit(response, { label: mainT('tts.audioLabel') })
-    return { pcmBuffer, pcmSampleRate: 24000 }
+    return postSpeech(endpoint, openAiPayload, { pcmSampleRate: 24000, allowPrivateNetwork: true })
   }
 
   // ElevenLabs: request pcm_16000 for streaming
@@ -333,64 +332,19 @@ async function synthesizeRemoteTts(sessionPayload, text, signal) {
     if (!payload.voice) throw new Error(mainT('tts.elevenLabsVoiceMissing'))
 
     const endpoint = `${baseUrl}/text-to-speech/${encodeURIComponent(payload.voice)}?output_format=pcm_16000`
-    const requestBody = JSON.stringify({
+    return postSpeech(endpoint, {
       text: content,
       model_id: payload.model || 'eleven_multilingual_v2',
       ...(normalizeLanguageCode(payload.language) ? { language_code: normalizeLanguageCode(payload.language) } : {}),
-    })
-    const headers = {
-      Accept: 'audio/pcm',
-      'Content-Type': 'application/json',
-      ...buildAuthorizationHeaders(payload.providerId, payload.apiKey),
-    }
-
-    const response = await performNetworkRequestWithRetry(endpoint, {
-      allowPrivateNetwork: true,
-      method: 'POST',
-      headers,
-      body: requestBody,
-      timeoutMs: synthTimeoutMs,
-      timeoutMessage: synthTimeoutMessage,
-      signal,
-      onRetry: logTtsRetry,
-    })
-
-    if (!response.ok) {
-      throw new Error(await extractResponseErrorMessage(response, mainT('audio.speechStatus', { status: response.status })))
-    }
-
-    const pcmBuffer = await readResponseBufferWithLimit(response, { label: mainT('tts.audioLabel') })
-    return { pcmBuffer, pcmSampleRate: 16000 }
+    }, { pcmSampleRate: 16000, allowPrivateNetwork: true, accept: 'audio/pcm' })
   }
 
   if (isXaiSpeechOutputProvider(payload.providerId)) {
     const endpoint = `${baseUrl}/tts`
-    const requestBody = JSON.stringify(buildXaiTtsRequestBody(payload, content, {
+    return postSpeech(endpoint, buildXaiTtsRequestBody(payload, content, {
       codec: 'pcm',
       sampleRate: 24000,
-    }))
-    const headers = {
-      'Content-Type': 'application/json',
-      ...buildAuthorizationHeaders(payload.providerId, payload.apiKey),
-    }
-
-    const response = await performNetworkRequestWithRetry(endpoint, {
-      allowPrivateNetwork: true,
-      method: 'POST',
-      headers,
-      body: requestBody,
-      timeoutMs: synthTimeoutMs,
-      timeoutMessage: synthTimeoutMessage,
-      signal,
-      onRetry: logTtsRetry,
-    })
-
-    if (!response.ok) {
-      throw new Error(await extractResponseErrorMessage(response, mainT('audio.speechStatus', { status: response.status })))
-    }
-
-    const pcmBuffer = await readResponseBufferWithLimit(response, { label: mainT('tts.audioLabel') })
-    return { pcmBuffer, pcmSampleRate: 24000 }
+    }), { pcmSampleRate: 24000, allowPrivateNetwork: true })
   }
 
   // Volcengine
@@ -428,7 +382,7 @@ async function synthesizeRemoteTts(sessionPayload, text, signal) {
   // MiniMax
   if (isMiniMaxSpeechOutputProvider(payload.providerId)) {
     const endpoint = `${baseUrl}/t2a_v2`
-    const requestBody = JSON.stringify({
+    const data = await postSpeech(endpoint, {
       model: payload.model || 'speech-2.8-turbo',
       text: content,
       stream: false,
@@ -449,26 +403,6 @@ async function synthesizeRemoteTts(sessionPayload, text, signal) {
       },
       language_boost: mapLanguageToMiniMaxBoost(payload.language),
     })
-    const headers = {
-      'Content-Type': 'application/json',
-      ...buildAuthorizationHeaders(payload.providerId, payload.apiKey),
-    }
-
-    const response = await performNetworkRequestWithRetry(endpoint, {
-      method: 'POST',
-      headers,
-      body: requestBody,
-      timeoutMs: synthTimeoutMs,
-      timeoutMessage: synthTimeoutMessage,
-      signal,
-      onRetry: logTtsRetry,
-    })
-
-    if (!response.ok) {
-      throw new Error(await extractResponseErrorMessage(response, mainT('audio.speechStatus', { status: response.status })))
-    }
-
-    const data = await readJsonSafe(response)
     if (Number(data?.base_resp?.status_code ?? 0) !== 0) {
       throw new Error(data?.base_resp?.status_msg ?? data?.message ?? mainT('audio.minimaxSpeechError'))
     }
@@ -484,7 +418,7 @@ async function synthesizeRemoteTts(sessionPayload, text, signal) {
   // DashScope
   if (isDashScopeSpeechOutputProvider(payload.providerId)) {
     const endpoint = `${baseUrl}/services/aigc/multimodal-generation/generation`
-    const requestBody = JSON.stringify({
+    const data = await postSpeech(endpoint, {
       model: resolveDashScopeTtsModel(payload.model),
       input: {
         text: content,
@@ -492,26 +426,6 @@ async function synthesizeRemoteTts(sessionPayload, text, signal) {
         language_type: mapLanguageToDashScopeType(payload.language),
       },
     })
-    const headers = {
-      'Content-Type': 'application/json',
-      ...buildAuthorizationHeaders(payload.providerId, payload.apiKey),
-    }
-
-    const response = await performNetworkRequestWithRetry(endpoint, {
-      method: 'POST',
-      headers,
-      body: requestBody,
-      timeoutMs: synthTimeoutMs,
-      timeoutMessage: synthTimeoutMessage,
-      signal,
-      onRetry: logTtsRetry,
-    })
-
-    if (!response.ok) {
-      throw new Error(await extractResponseErrorMessage(response, mainT('audio.speechStatus', { status: response.status })))
-    }
-
-    const data = await readJsonSafe(response)
     const audioUrl = String(data?.output?.audio?.url ?? data?.output?.audio_url ?? '').trim()
     if (!audioUrl) throw new Error(mainT('audio.dashscopeNoAudioUrl'))
 

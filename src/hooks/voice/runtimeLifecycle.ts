@@ -1,3 +1,5 @@
+import { cancelVoiceCaptureIfUnopened } from '../../features/voice/voiceCaptureAttempt.ts'
+import { stopStreamingCapture } from './streamingCapture.ts'
 import type { MutableRefObject } from 'react'
 import type { WakewordRuntimeController } from '../../features/hearing/wakewordRuntime.ts'
 import type { ParaformerStreamSession } from '../../features/hearing/localParaformer.ts'
@@ -26,6 +28,7 @@ export type CleanupVoiceRuntimeResourcesOptions = {
 export function cleanupVoiceRuntimeResources(
   options: CleanupVoiceRuntimeResourcesOptions,
 ) {
+  cancelVoiceCaptureIfUnopened()
   options.clearPendingVoiceRestart()
   options.recognitionRef.current?.abort()
   options.stopApiRecording(true)
@@ -33,12 +36,9 @@ export function cleanupVoiceRuntimeResources(
 
   options.speechLevelPublisher.reset()
   options.stopAllSpeechOutput()
-  options.paraformerSessionRef.current?.abort()
-  options.paraformerSessionRef.current = null
-  options.sensevoiceSessionRef.current?.abort()
-  options.sensevoiceSessionRef.current = null
-  options.tencentAsrSessionRef.current?.abort()
-  options.tencentAsrSessionRef.current = null
+  stopStreamingCapture(options.paraformerSessionRef)
+  stopStreamingCapture(options.sensevoiceSessionRef)
+  stopStreamingCapture(options.tencentAsrSessionRef)
   options.wakewordRuntimeRef.current?.destroy()
   options.wakewordRuntimeRef.current = null
   cancelPendingWakewordAck({

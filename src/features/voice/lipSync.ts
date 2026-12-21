@@ -1,4 +1,4 @@
-import { clamp } from '../../lib/common.ts'
+import { trackSpeechLevel } from './speechLevel.ts'
 import { createLogger } from '../../lib/logger.ts'
 
 const log = createLogger('voice.lip-sync')
@@ -18,21 +18,18 @@ export type SpeechLevelController = {
 export function createSpeechLevelController(
   options: SpeechLevelControllerOptions,
 ): SpeechLevelController {
-  let animationFrameId: number | null = null
   let simulationTimerId: number | null = null
+  let stopTracking: (() => void) | undefined
   let cleanupAudio: (() => void) | null = null
 
   const stop = () => {
-    if (animationFrameId) {
-      window.cancelAnimationFrame(animationFrameId)
-      animationFrameId = null
-    }
-
-    if (simulationTimerId) {
+    if (simulationTimerId !== null) {
       window.clearInterval(simulationTimerId)
       simulationTimerId = null
     }
 
+    stopTracking?.()
+    stopTracking = undefined
     cleanupAudio?.()
     cleanupAudio = null
     options.onLevelChange(0)
@@ -64,6 +61,10 @@ export function createSpeechLevelController(
 
     try {
       const audioContext = new AudioContext()
+      cleanupAudio = () => {
+        void audioContext.close().catch(() => { log.debug('lip sync audio context close failed', { errorPresent: true }) })
+      }
+
       const analyser = audioContext.createAnalyser()
       analyser.fftSize = options.analyserFftSize ?? 512
 
@@ -71,34 +72,8 @@ export function createSpeechLevelController(
       source.connect(analyser)
       analyser.connect(audioContext.destination)
 
-      const dataArray = new Uint8Array(analyser.fftSize)
-      let disposed = false
-
-      const tick = () => {
-        if (disposed) {
-          return
-        }
-
-        analyser.getByteTimeDomainData(dataArray)
-        let sum = 0
-
-        for (const value of dataArray) {
-          const normalized = (value - 128) / 128
-          sum += normalized * normalized
-        }
-
-        const rms = Math.sqrt(sum / dataArray.length)
-        options.onLevelChange(clamp((rms - 0.011) * 7.5, 0, 1))
-        animationFrameId = window.requestAnimationFrame(tick)
-      }
-
-      cleanupAudio = () => {
-        disposed = true
-        void audioContext.close().catch(() => { log.debug('lip sync audio context close failed', { errorPresent: true }) })
-      }
-
       void audioContext.resume().catch(() => { log.debug('lip sync audio context resume failed', { errorPresent: true }) })
-      animationFrameId = window.requestAnimationFrame(tick)
+      stopTracking = trackSpeechLevel(analyser, options.onLevelChange, 0.011, 7.5)
     } catch {
       log.debug('lip sync analyser unavailable; falling back to text simulation', { errorPresent: true })
       simulateText(fallbackText, fallbackRate)

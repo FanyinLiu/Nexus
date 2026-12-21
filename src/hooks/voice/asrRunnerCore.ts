@@ -21,6 +21,7 @@
  *   can clear them through the existing `clear*ConversationState` bindings.
  */
 
+import { startingCaptures } from './streamingCapture.ts'
 import type { MutableRefObject } from 'react'
 import { normalizeRecognizedVoiceTranscript } from '../../features/hearing/core.ts'
 import { resolveSherpaStreamIdleTimeoutMs } from '../../features/voice/sherpaIdleTimeout.ts'
@@ -341,6 +342,7 @@ type AsrAbortableSession = {
 }
 
 export type AsrSessionHandlers = {
+  signal: AbortSignal
   onActivity: (rms: number) => void
   onError: (message: string) => void
 }
@@ -380,8 +382,6 @@ export type StreamingAsrAdapter<
   presetSilenceMs: number
   initialLastSpeechAt?: () => number
   partialTranscript: () => string
-  /** Paraformer/Tencent also treat a lost session as finalizing. */
-  isTurnEndFinalizing?: (run: AsrRunHandles<TSession>) => boolean
   /** Paraformer arms only on VAD speech start, never on every frame. */
   armNoSpeechTimerOnSpeech?: boolean
   /** Paraformer skips RMS level updates while the Silero detector is live. */
@@ -417,7 +417,7 @@ export type StreamingAsrAdapter<
   onTurnEndWait?: (tick: TurnEndTick, run: AsrRunHandles<TSession>) => void
   longIdleFinalize?: (run: AsrRunHandles<TSession>) => AsrFinalizeRequest
   maxDurationFinalize?: (run: AsrRunHandles<TSession>) => AsrFinalizeRequest
-  cleanupOnError?: (session: TSession | null, run: AsrRunHandles<TSession>) => void
+  cleanupOnError?: () => void
 }
 
 /**
@@ -432,9 +432,13 @@ export async function runStreamingAsrConversation<
   deps: AsrConversationDeps,
   adapter: StreamingAsrAdapter<TSession, TStopResult, TState>,
 ): Promise<void> {
+  if (startingCaptures.has(adapter.sessionRef)) return
   const plan = beginAsrConversation(deps, adapter.prepare, adapter.clearConversationState)
   if (!plan) return
 
+  const startup = new AbortController()
+  startingCaptures.set(adapter.sessionRef, startup)
+  const previous = adapter.sessionRef.current
   let session: TSession | null = null
   let speechDetected = false
   let finalizing = false
@@ -455,13 +459,14 @@ export async function runStreamingAsrConversation<
   }
 
   const finalize = async (detail: string, hints: AsrFinalizeHints = {}) => {
-    if (!session || finalizing) return
+    if (!session || finalizing || adapter.sessionRef.current !== session) return
 
     finalizing = true
     stopBackchannel()
     turnEnd?.stop()
     adapter.clearConversationState()
 
+    let released = false
     try {
       deps.dispatchVoiceSessionAndSync({
         type: 'stt_finalizing',
@@ -471,7 +476,10 @@ export async function runStreamingAsrConversation<
       deps.updateVoicePipeline('transcribing', detail)
 
       const stopResult = await adapter.stopSession(session, run, hints)
+      // Stop or restart can replace the owner while a provider is decoding.
+      if (adapter.sessionRef.current !== session) return
       adapter.sessionRef.current = null
+      released = true
       const transcript = normalizeRecognizedVoiceTranscript(
         adapter.transcriptFromStop(stopResult, run, hints),
       )
@@ -485,7 +493,8 @@ export async function runStreamingAsrConversation<
       adapter.appendCompleteTrace?.(stopResult, run, hints)
       await deps.handleRecognizedVoiceTranscript(transcript, { traceId: run.traceId })
     } catch (error) {
-      adapter.sessionRef.current = null
+      if (adapter.sessionRef.current !== (released ? null : session)) return
+      if (!released) adapter.sessionRef.current = null
       deps.handleVoiceListeningFailure(
         humanizeVoiceError(error, { ti: deps.ti }),
       )
@@ -494,7 +503,7 @@ export async function runStreamingAsrConversation<
 
   const armNoSpeechTimer = () => {
     const state = adapter.conversationRef.current
-    if (!state || !session) return
+    if (!state || !session || adapter.sessionRef.current !== session || finalizing) return
 
     if (state.noSpeechTimer) {
       window.clearTimeout(state.noSpeechTimer)
@@ -549,7 +558,7 @@ export async function runStreamingAsrConversation<
   }
 
   const handleSessionError = (message: string) => {
-    if (finalizing) return
+    if (startup.signal.aborted || finalizing || adapter.sessionRef.current !== session) return
 
     finalizing = true
     stopBackchannel()
@@ -583,9 +592,7 @@ export async function runStreamingAsrConversation<
       partialTranscript: adapter.partialTranscript,
       getSpeechStartedAt: clock.getSpeechStartedAt,
       getLastSpeechAt: clock.getLastSpeechAt,
-      isFinalizing: () => adapter.isTurnEndFinalizing
-        ? adapter.isTurnEndFinalizing(run)
-        : finalizing,
+      isFinalizing: () => finalizing || !run.isCurrentSession(),
       onEnd: () => adapter.onTurnEndEnd(run),
       onWait: (tick) => adapter.onTurnEndWait?.(tick, run),
       backchannel: deps.backchannel,
@@ -606,13 +613,18 @@ export async function runStreamingAsrConversation<
     })
 
     session = await adapter.startSession(run, {
+      signal: startup.signal,
       onActivity: handleActivity,
       onError: handleSessionError,
     })
 
-    // A null session means a concurrent start won during the await; the
-    // provider already aborted its own handle.
-    if (!session) return
+    // Only install the handle if no other start won while this one waited.
+    if (!session || startup.signal.aborted || finalizing || adapter.sessionRef.current !== previous) {
+      if (!finalizing) turnEnd.stop()
+      session?.abort()
+      adapter.cleanupOnError?.()
+      return
+    }
 
     adapter.sessionRef.current = session
     adapter.conversationRef.current = {
@@ -635,13 +647,17 @@ export async function runStreamingAsrConversation<
       void finalize(next.detail, next.hints)
     }, API_RECORDING_MAX_DURATION_MS)
   } catch (error) {
+    const stale = adapter.sessionRef.current !== (session ?? previous)
+    if (!finalizing) turnEnd?.stop()
+    adapter.cleanupOnError?.()
+    session?.abort()
+    if (startup.signal.aborted || stale || finalizing) return
+    if (session) adapter.sessionRef.current = null
     stopBackchannel()
-    turnEnd?.stop()
     adapter.clearConversationState()
     deps.setVoiceState('idle')
     deps.setMood('idle')
     deps.setSpeechLevelValue(0)
-    adapter.cleanupOnError?.(session, run)
     if (isVoiceCaptureCancelled(error)) return
 
     const message = humanizeVoiceError(error, { ti: deps.ti })
@@ -649,5 +665,7 @@ export async function runStreamingAsrConversation<
     deps.updateVoicePipeline('idle', message)
     deps.setError(message)
     deps.showPetStatus(message, 4_800, 4_500)
+  } finally {
+    startingCaptures.delete(adapter.sessionRef)
   }
 }

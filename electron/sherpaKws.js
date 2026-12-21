@@ -10,26 +10,8 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { app } from 'electron'
-import { createRequire } from 'node:module'
-import { findModelDir, getPrimaryModelsDir } from './services/modelPaths.js'
-import { createLogger } from './logger.js'
-
-const require = createRequire(import.meta.url)
-const log = createLogger('SherpaKWS')
-
-let sherpa = null
-try {
-  sherpa = require('sherpa-onnx-node')
-} catch {
-  log.warn('sherpa-onnx-node is not installed or failed to load.')
-}
-
-let toPinyin = null
-try {
-  ;({ pinyin: toPinyin } = require('pinyin-pro'))
-} catch {
-  log.warn('pinyin-pro is not installed or failed to load.')
-}
+import { getPinyin, getSherpa, speechIdleTimer } from './services/speechDependencies.js'
+import { getModelsRoots, getPrimaryModelsDir, isModelFile } from './services/modelPaths.js'
 
 const SAMPLE_RATE = 16000
 const ENGLISH_KWS_DIRNAME = 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'
@@ -41,13 +23,14 @@ const SPACE_REGEX = /\s+/g
 const WAKE_WORD_LIST_SEPARATOR_PATTERN = /[,，;；|\/\n\r]+/g
 const WAKE_WORD_ALIASES = ['星会', '星慧', '星惠', '星辉', '星晖', '星回']
 
-// Per-user writable root for generated keyword files. We can't write into a
-// bundled kwsDir on packaged mac (resourcesPath is read-only), so custom wake
-// word txt files go under userData/kws-keywords/<dirname>/ instead.
-function getKeywordOverlayDir(dirName) {
-  const base = path.join(app.getPath('userData'), 'kws-keywords', dirName)
-  try { fs.mkdirSync(base, { recursive: true }) } catch {}
-  return base
+// Status probes never write a user's tentative wake words to disk.
+function writeKeywords(modelKind, content) {
+  const zh = modelKind === 'zh'
+  const dir = path.join(app.getPath('userData'), 'kws-keywords', zh ? CHINESE_KWS_DIRNAME : ENGLISH_KWS_DIRNAME)
+  fs.mkdirSync(dir, { recursive: true })
+  const target = path.join(dir, zh ? CHINESE_CUSTOM_KEYWORDS_FILE : ENGLISH_CUSTOM_KEYWORDS_FILE)
+  fs.writeFileSync(target, content, 'utf8')
+  return target
 }
 
 function normalizeWakeWord(value) {
@@ -108,45 +91,32 @@ function containsCjkCharacters(value) {
   return CJK_CHAR_REGEX.test(value)
 }
 
-function pickModelFile(kwsDir, prefix) {
-  if (!fs.existsSync(kwsDir)) return null
-
-  const preferredNames = [
-    `${prefix}-epoch-12-avg-2-chunk-16-left-64.onnx`,
-    `${prefix}-epoch-99-avg-1-chunk-16-left-64.onnx`,
-  ]
-
-  for (const name of preferredNames) {
-    const candidate = path.join(kwsDir, name)
-    if (fs.existsSync(candidate)) {
-      return candidate
+// All three networks must come from one checkpoint and one installation.
+function resolveModelFiles(directory) {
+  for (const root of getModelsRoots()) {
+    const dir = path.join(root, directory)
+    const tokens = path.join(dir, 'tokens.txt')
+    if (!isModelFile(tokens)) continue
+    if (directory === ENGLISH_KWS_DIRNAME && !isModelFile(path.join(dir, 'bpe.model'))
+      && !['keywords.txt', 'keywords_raw.txt'].every(name => isModelFile(path.join(dir, name)))) continue
+    let names
+    try {
+      names = fs.readdirSync(dir)
+    } catch {
+      console.warn('[SherpaKWS] Cannot list model files')
+      continue
+    }
+    const suffixes = names.filter(name => name.startsWith('encoder-') && name.endsWith('.onnx')
+      && !name.endsWith('.int8.onnx')).map(name => name.slice('encoder-'.length)).sort().reverse()
+    const preferred = ['epoch-12-avg-2-chunk-16-left-64.onnx', 'epoch-99-avg-1-chunk-16-left-64.onnx']
+    for (const suffix of new Set([...preferred, ...suffixes])) {
+      const encoder = path.join(dir, 'encoder-' + suffix)
+      const decoder = path.join(dir, 'decoder-' + suffix)
+      const joiner = path.join(dir, 'joiner-' + suffix)
+      if ([encoder, decoder, joiner].every(isModelFile)) return { encoder, decoder, joiner, tokens }
     }
   }
-
-  const matches = fs.readdirSync(kwsDir)
-    .filter((name) => (
-      name.startsWith(`${prefix}-`)
-      && name.endsWith('.onnx')
-      && !name.endsWith('.int8.onnx')
-    ))
-    .sort((left, right) => right.localeCompare(left))
-
-  if (!matches.length) return null
-
-  return path.join(kwsDir, matches[0])
-}
-
-function resolveModelFiles(kwsDir) {
-  const encoder = pickModelFile(kwsDir, 'encoder')
-  const decoder = pickModelFile(kwsDir, 'decoder')
-  const joiner = pickModelFile(kwsDir, 'joiner')
-  const tokens = path.join(kwsDir, 'tokens.txt')
-
-  if (!encoder || !decoder || !joiner || !fs.existsSync(tokens)) {
-    return null
-  }
-
-  return { encoder, decoder, joiner, tokens }
+  return null
 }
 
 function buildEnglishKeywordMap(kwsDir) {
@@ -169,69 +139,23 @@ function buildEnglishKeywordMap(kwsDir) {
   for (let index = 0; index < count; index += 1) {
     const raw = rawLines[index]
     const encoded = encodedLines[index]
-    entries.set(raw.replace(SPACE_REGEX, ' ').toUpperCase(), { raw, encoded })
+    entries.set(raw.replace(SPACE_REGEX, ' ').toUpperCase(), encoded)
   }
 
   return entries
 }
 
-function ensureEnglishKeywordsFileAllowlist(kwsDir, wakeWord) {
-  const wakeWords = getEnglishWakeWordCandidates(wakeWord)
-  const keywords = buildEnglishKeywordMap(kwsDir)
-  if (!keywords || !wakeWords.length) return null
-
+function buildEnglishKeywords(dir, wakeWord, useBpe) {
+  const labels = getEnglishWakeWordCandidates(wakeWord)
+  const keywords = useBpe ? null : buildEnglishKeywordMap(dir)
   const lines = []
-  for (const label of wakeWords) {
-    const normalized = label.replace(SPACE_REGEX, ' ').toUpperCase()
-    const matched = keywords.get(normalized)
-    if (!matched) return null
-    lines.push(`${matched.encoded} @${label}`)
+  for (const label of labels) {
+    const normalized = label.toUpperCase()
+    const encoded = useBpe ? normalized : keywords?.get(normalized)
+    if (!encoded) return null
+    lines.push(`${encoded} @${label}`)
   }
-
-  const targetFile = path.join(getKeywordOverlayDir(ENGLISH_KWS_DIRNAME), ENGLISH_CUSTOM_KEYWORDS_FILE)
-  const content = `${lines.join('\n')}\n`
-
-  if (content !== _lastEnglishRawKeywordFileContent) {
-    fs.writeFileSync(targetFile, content, 'utf8')
-    _lastEnglishRawKeywordFileContent = content
-  }
-
-  return {
-    keywordsFile: targetFile,
-    label: wakeWords[0],
-  }
-}
-
-let _lastEnglishRawKeywordFileContent = ''
-
-// Write a raw-text English keywords file and let sherpa-onnx's C++ BPE
-// encoder tokenize at load time via modelingUnit='bpe' + bpeVocab. This
-// unlocks arbitrary custom English wake words (e.g. "HEY NEXUS") instead
-// of the fixed 9-keyword allowlist baked into keywords_raw.txt.
-function ensureEnglishRawKeywordsFile(_kwsDir, wakeWord) {
-  const wakeWords = getEnglishWakeWordCandidates(wakeWord)
-  if (!wakeWords.length) return null
-
-  const lines = wakeWords
-    .map((label) => {
-      const normalized = label.replace(SPACE_REGEX, ' ').toUpperCase()
-      return normalized ? `${normalized} @${label}` : ''
-    })
-    .filter(Boolean)
-  if (!lines.length) return null
-
-  const targetFile = path.join(getKeywordOverlayDir(ENGLISH_KWS_DIRNAME), ENGLISH_CUSTOM_KEYWORDS_FILE)
-  const content = `${lines.join('\n')}\n`
-
-  if (content !== _lastEnglishRawKeywordFileContent) {
-    fs.writeFileSync(targetFile, content, 'utf8')
-    _lastEnglishRawKeywordFileContent = content
-  }
-
-  return {
-    keywordsFile: targetFile,
-    label: wakeWords[0],
-  }
+  return lines.length ? lines.join('\n') + '\n' : null
 }
 
 function extractChineseCharacters(value) {
@@ -288,10 +212,10 @@ function normalizeTokenForVocab(token, vocab) {
 }
 
 function buildChineseKeywordTokenString(wakeWord, tokensFile) {
-  if (!toPinyin) return null
-
   const characters = extractChineseCharacters(wakeWord)
   if (!characters) return null
+  const toPinyin = getPinyin()
+  if (!toPinyin) return null
 
   const initials = toPinyin(characters, {
     toneType: 'none',
@@ -327,8 +251,6 @@ function buildChineseKeywordTokenString(wakeWord, tokensFile) {
   return tokens.join(' ')
 }
 
-let _lastKeywordFileContent = ''
-
 function buildChineseKeywordLines(kwsDir, wakeWord) {
   const wakeWords = getChineseWakeWordCandidates(wakeWord)
   if (!wakeWords.length) return null
@@ -342,25 +264,7 @@ function buildChineseKeywordLines(kwsDir, wakeWord) {
     lines.push(`${tokenString} @${label}`)
   }
 
-  return lines.join('\n')
-}
-
-function ensureChineseKeywordsFile(kwsDir, wakeWord) {
-  const lines = buildChineseKeywordLines(kwsDir, wakeWord)
-  if (!lines) return null
-
-  const targetFile = path.join(getKeywordOverlayDir(CHINESE_KWS_DIRNAME), CHINESE_CUSTOM_KEYWORDS_FILE)
-  const content = `${lines}\n`
-
-  if (content !== _lastKeywordFileContent) {
-    fs.writeFileSync(targetFile, content, 'utf8')
-    _lastKeywordFileContent = content
-  }
-
-  return {
-    keywordsFile: targetFile,
-    label: getChineseWakeWordCandidates(wakeWord)[0],
-  }
+  return lines.join('\n') + '\n'
 }
 
 function resolveKwsRuntime(options = {}) {
@@ -387,8 +291,7 @@ function resolveKwsRuntime(options = {}) {
   }
 
   if (hasChineseWakeWord) {
-    const kwsDir = findModelDir(CHINESE_KWS_DIRNAME)
-    const modelFiles = kwsDir ? resolveModelFiles(kwsDir) : null
+    const modelFiles = resolveModelFiles(CHINESE_KWS_DIRNAME)
     if (!modelFiles) {
       return {
         config: null,
@@ -397,7 +300,7 @@ function resolveKwsRuntime(options = {}) {
       }
     }
 
-    const keywordConfig = ensureChineseKeywordsFile(kwsDir, wakeWord)
+    const keywordConfig = buildChineseKeywordLines(path.dirname(modelFiles.tokens), wakeWord)
     if (!keywordConfig) {
       return {
         config: null,
@@ -409,18 +312,16 @@ function resolveKwsRuntime(options = {}) {
     return {
       config: {
         ...modelFiles,
-        keywordsFile: keywordConfig.keywordsFile,
+        content: keywordConfig,
         cacheKey: `zh:${wakeWordSignature}`,
         modelKind: 'zh',
-        wakeWord: keywordConfig.label,
       },
       reason: '',
       modelKind: 'zh',
     }
   }
 
-  const kwsDir = findModelDir(ENGLISH_KWS_DIRNAME)
-  const modelFiles = kwsDir ? resolveModelFiles(kwsDir) : null
+  const modelFiles = resolveModelFiles(ENGLISH_KWS_DIRNAME)
   if (!modelFiles) {
     return {
       config: null,
@@ -431,12 +332,10 @@ function resolveKwsRuntime(options = {}) {
 
   // Prefer runtime BPE encoding when bpe.model ships with the KWS model —
   // that lets any English wake word work, not just the 9 allowlist entries.
+  const kwsDir = path.dirname(modelFiles.tokens)
   const bpeVocab = path.join(kwsDir, 'bpe.model')
-  const useRuntimeBpe = fs.existsSync(bpeVocab)
-
-  const keywordConfig = useRuntimeBpe
-    ? ensureEnglishRawKeywordsFile(kwsDir, wakeWord)
-    : ensureEnglishKeywordsFileAllowlist(kwsDir, wakeWord)
+  const useRuntimeBpe = isModelFile(bpeVocab)
+  const keywordConfig = buildEnglishKeywords(kwsDir, wakeWord, useRuntimeBpe)
 
   if (!keywordConfig) {
     return {
@@ -451,12 +350,11 @@ function resolveKwsRuntime(options = {}) {
   return {
     config: {
       ...modelFiles,
-      keywordsFile: keywordConfig.keywordsFile,
+      content: keywordConfig,
       bpeVocab: useRuntimeBpe ? bpeVocab : '',
       modelingUnit: useRuntimeBpe ? 'bpe' : '',
       cacheKey: `en${useRuntimeBpe ? '-bpe' : ''}:${wakeWordSignature}`,
       modelKind: 'en',
-      wakeWord: keywordConfig.label,
     },
     reason: '',
     modelKind: 'en',
@@ -465,6 +363,7 @@ function resolveKwsRuntime(options = {}) {
 
 class SherpaKwsService {
   constructor() {
+    this.idle = speechIdleTimer(() => this.destroy())
     this.spotter = null
     this.stream = null
     this.initialized = false
@@ -472,18 +371,18 @@ class SherpaKwsService {
     this.runtimeCacheKey = ''
     this.runtimeConfig = null
     this._feedCallCount = 0
-    this._feedRmsAccum = 0
-    this._feedPeakAccum = 0
+    this._heardAudio = false
+    this._lowVolumeStreak = 0
   }
 
   isAvailable(options = {}) {
-    return sherpa !== null && resolveKwsRuntime(options).config !== null
+    return resolveKwsRuntime(options).config !== null && getSherpa() !== null
   }
 
   getStatus(options = {}) {
     const runtime = resolveKwsRuntime(options)
     return {
-      installed: sherpa !== null,
+      installed: getSherpa() !== null,
       modelFound: runtime.config !== null,
       modelsDir: getPrimaryModelsDir(),
       active: this.active,
@@ -493,11 +392,6 @@ class SherpaKwsService {
   }
 
   init(options = {}) {
-    if (!sherpa || !sherpa.KeywordSpotter) {
-      console.error('[SherpaKWS] sherpa-onnx-node KeywordSpotter not available')
-      return false
-    }
-
     const runtime = resolveKwsRuntime(options)
     const modelConfig = runtime.config
     if (!modelConfig) {
@@ -505,7 +399,14 @@ class SherpaKwsService {
       return false
     }
 
-    if (this.initialized && this.runtimeCacheKey === modelConfig.cacheKey && this.spotter) {
+    const sherpa = getSherpa()
+    if (!sherpa || !sherpa.KeywordSpotter) {
+      console.error('[SherpaKWS] sherpa-onnx-node KeywordSpotter not available')
+      return false
+    }
+
+    if (this.initialized && this.runtimeCacheKey === modelConfig.cacheKey
+      && this.runtimeConfig.encoder === modelConfig.encoder && this.spotter) {
       return true
     }
 
@@ -545,7 +446,7 @@ class SherpaKwsService {
           featureDim: 80,
         },
         modelConfig: modelConfigPayload,
-        keywordsFile: modelConfig.keywordsFile,
+        keywordsFile: writeKeywords(modelConfig.modelKind, modelConfig.content),
         keywordsThreshold: 0.10,
         keywordsScore: 2.5,
         maxActivePaths: 4,
@@ -554,10 +455,9 @@ class SherpaKwsService {
 
       this.initialized = true
       this.runtimeCacheKey = modelConfig.cacheKey
-      this.runtimeConfig = modelConfig
+      this.runtimeConfig = { modelKind: modelConfig.modelKind, encoder: modelConfig.encoder }
       console.info('[SherpaKWS] KeywordSpotter initialized', {
         modelKind: modelConfig.modelKind,
-        wakeWord: modelConfig.wakeWord,
       })
       return true
     } catch (error) {
@@ -569,11 +469,16 @@ class SherpaKwsService {
   start(options = {}) {
     if (!this.init(options)) return false
 
-    this.stream = this.spotter.createStream()
+    try {
+      this.stream = this.spotter.createStream()
+    } catch (error) {
+      this.stop()
+      throw error
+    }
+    this.idle.cancel()
     this.active = true
     console.info('[SherpaKWS] Listening started', {
       modelKind: this.runtimeConfig?.modelKind,
-      wakeWord: this.runtimeConfig?.wakeWord,
     })
     return true
   }
@@ -585,54 +490,23 @@ class SherpaKwsService {
   feed(samples, sampleRate = SAMPLE_RATE) {
     if (!this.stream || !this.spotter || !this.active) return { keyword: null }
 
-    // Sanity log: compute RMS/peak across the chunk and emit a rolling
-    // summary roughly every ~6 seconds (50 chunks @ 2048/16000Hz). Lets us
-    // tell whether audio is actually arriving when the listener fails silently.
-    let sumSquares = 0
-    let peak = 0
-    for (let i = 0; i < samples.length; i += 1) {
-      const value = samples[i]
-      sumSquares += value * value
-      const absValue = value < 0 ? -value : value
-      if (absValue > peak) peak = absValue
-    }
-    const rms = samples.length ? Math.sqrt(sumSquares / samples.length) : 0
-    this._feedRmsAccum += rms
-    if (peak > this._feedPeakAccum) this._feedPeakAccum = peak
-    this._feedCallCount += 1
-    if (this._feedCallCount >= 50) {
-      const avgRms = this._feedRmsAccum / this._feedCallCount
-      const peakAccum = this._feedPeakAccum
-      const roundedAvgRms = Number(avgRms.toFixed(4))
-      const roundedPeak = Number(peakAccum.toFixed(4))
-      console.info('[SherpaKWS] Audio flowing', {
-        chunks: this._feedCallCount,
-        avgRms: roundedAvgRms,
-        peak: roundedPeak,
-        wakeWord: this.runtimeConfig?.wakeWord,
-      })
-      // Typical normal speech: peak ~0.1–0.5. Peaks consistently below 0.02
-      // mean the wake-engine effectively hears static — the Zipformer can't
-      // recover acoustic evidence for the keyword and the user ends up
-      // shouting "星绘" repeatedly before one loud-enough pass trips the
-      // threshold. Warn loudly so it's obvious this is a mic-gain issue,
-      // not a model/threshold bug.
-      if (peakAccum < 0.02) {
-        this._lowVolumeStreak = (this._lowVolumeStreak || 0) + 1
-      } else {
-        this._lowVolumeStreak = 0
+    // One sample above the threshold rules out a quiet 50-chunk window.
+    // Stop scanning there. Recognition still receives every sample.
+    if (!this._heardAudio) {
+      for (let i = 0; i < samples.length; i++) {
+        if (Math.abs(samples[i]) >= 0.02) {
+          this._heardAudio = true
+          break
+        }
       }
-      if (this._lowVolumeStreak >= 2) {
-        console.warn(
-          '[SherpaKWS] mic volume too low — wake word may need to be shouted to trigger. '
-          + 'Raise the microphone level in Windows Sound settings, move closer to the mic, '
-          + 'or enable mic boost on the device.',
-          { avgRms: roundedAvgRms, peak: roundedPeak, lowVolumeStreak: this._lowVolumeStreak },
-        )
+    }
+    if (++this._feedCallCount === 50) {
+      this._lowVolumeStreak = this._heardAudio ? 0 : this._lowVolumeStreak + 1
+      if (this._lowVolumeStreak === 2) {
+        console.warn('[SherpaKWS] Mic volume too low for reliable wake word detection. Check microphone input level.')
       }
       this._feedCallCount = 0
-      this._feedRmsAccum = 0
-      this._feedPeakAccum = 0
+      this._heardAudio = false
     }
 
     this.stream.acceptWaveform({ samples, sampleRate })
@@ -644,7 +518,6 @@ class SherpaKwsService {
     const result = this.spotter.getResult(this.stream)
     if (result && result.keyword) {
       const keyword = result.keyword.trim().replace(/^\//, '')
-      console.info('[SherpaKWS] Keyword detected:', keyword)
       // Rebuild the stream instead of just resetting — spotter.reset()
       // clears the decoder hypothesis but leaves the Zipformer encoder
       // hidden state damaged, which tanks detection sensitivity on the
@@ -657,14 +530,19 @@ class SherpaKwsService {
     return { keyword: null }
   }
 
-  stop() {
+  stop(retain = true) {
+    if (retain && this.spotter) this.idle.schedule()
     this.active = false
+    this._feedCallCount = 0
+    this._heardAudio = false
+    this._lowVolumeStreak = 0
     this.stream = null
     console.info('[SherpaKWS] Listening stopped')
   }
 
   destroy() {
-    this.stop()
+    this.stop(false)
+    this.idle.cancel()
     this.spotter = null
     this.initialized = false
     this.runtimeCacheKey = ''

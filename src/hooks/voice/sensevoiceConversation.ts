@@ -82,25 +82,12 @@ export async function startSenseVoiceConversation(
     initialLastSpeechAt: () => performance.now(),
     partialTranscript: () => '',
 
-    startSession: async (_run, handlers) => {
-      // Snapshot the ref before awaiting so we can detect a concurrent
-      // start path (e.g. wake-word retry) that wrote a different session
-      // during our await window.
-      const refBeforeAwait = params.sensevoiceSessionRef.current
-      const session = await startSenseVoiceStream({
-        onActivity: handlers.onActivity,
-        onError: handlers.onError,
-      }, params.ti)
-
-      // If another start path wrote a different session into the ref
-      // while we were awaiting startSenseVoiceStream, the in-flight one
-      // wins. Abort our just-started session rather than clobber.
-      if (params.sensevoiceSessionRef.current !== refBeforeAwait) {
-        try { session.abort() } catch { /* silent-catch-ok: the superseded session is being abandoned; abort is best-effort */ }
-        return null
-      }
-      return session
-    },
+    startSession: (_run, handlers) => startSenseVoiceStream({
+      signal: handlers.signal,
+      returnAudio: false,
+      onActivity: handlers.onActivity,
+      onError: handlers.onError,
+    }, params.ti),
 
     stopSession: async (session) => {
       // Reuse a decode started during the confident pause; only fall back to
@@ -172,13 +159,6 @@ export async function startSenseVoiceConversation(
     maxDurationFinalize: () => ({
       detail: params.ti('voice.pipeline.sensevoice_max_duration'),
     }),
-    cleanupOnError: (session) => {
-      // Prefer the local session handle — the ref may not have been
-      // assigned yet when startSenseVoiceStream threw.
-      session?.abort()
-      params.sensevoiceSessionRef.current?.abort()
-      params.sensevoiceSessionRef.current = null
-    },
   }
 
   await runStreamingAsrConversation(params, adapter)

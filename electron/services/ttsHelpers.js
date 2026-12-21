@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { createMonoWav } from '../../shared/monoWav.js'
 import { SPEECH_IPC_ERROR_CODES } from '../../shared/speechErrorCodes.js'
 import { normalizeBaseUrl, normalizeLanguageCode } from '../net.js'
 import {
@@ -151,28 +152,8 @@ export function extractMiniMaxVoiceOptions(data) {
 }
 
 export function createSilentWavBase64(durationMs = 450, sampleRate = 16000) {
-  const channelCount = 1
-  const bitsPerSample = 16
-  const bytesPerSample = bitsPerSample / 8
   const sampleCount = Math.max(1, Math.round(sampleRate * durationMs / 1000))
-  const dataSize = sampleCount * channelCount * bytesPerSample
-  const buffer = Buffer.alloc(44 + dataSize)
-
-  buffer.write('RIFF', 0)
-  buffer.writeUInt32LE(36 + dataSize, 4)
-  buffer.write('WAVE', 8)
-  buffer.write('fmt ', 12)
-  buffer.writeUInt32LE(16, 16)
-  buffer.writeUInt16LE(1, 20)
-  buffer.writeUInt16LE(channelCount, 22)
-  buffer.writeUInt32LE(sampleRate, 24)
-  buffer.writeUInt32LE(sampleRate * channelCount * bytesPerSample, 28)
-  buffer.writeUInt16LE(channelCount * bytesPerSample, 32)
-  buffer.writeUInt16LE(bitsPerSample, 34)
-  buffer.write('data', 36)
-  buffer.writeUInt32LE(dataSize, 40)
-
-  return buffer.toString('base64')
+  return Buffer.from(createMonoWav(sampleCount, sampleRate).buffer).toString('base64')
 }
 
 export function mapLanguageToMiniMaxBoost(language) {

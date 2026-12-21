@@ -40,6 +40,11 @@ export async function startParaformerConversation(
   let latestPartial = ''
   let vadDetector: VoiceActivityDetector | null = null
 
+  function discardDetector() {
+    void vadDetector?.destroy().catch(() => log.debug('VAD teardown failed', { errorPresent: true }))
+    vadDetector = null
+  }
+
   // The VAD's usual redemption window is the ordinary-text default.
   // turnEnd may shorten it for finished text or extend it for a trailing
   // connector; the detector itself is configured with that wider ceiling.
@@ -80,7 +85,6 @@ export async function startParaformerConversation(
     },
     presetSilenceMs: baseSilenceMs,
     partialTranscript: () => latestPartial,
-    isTurnEndFinalizing: (run) => run.isFinalizing() || !run.isCurrentSession(),
     armNoSpeechTimerOnSpeech: false,
     setFrameSpeechLevel: (rms) => {
       // When VAD is unavailable, fall back to RMS-based speech level display.
@@ -89,44 +93,47 @@ export async function startParaformerConversation(
       }
     },
 
-    startSession: async (run, handlers) => {
-      // ── Silero VAD for accurate speech boundary detection ──────────────
-      try {
-        vadDetector = await createVoiceActivityDetector({
-          onSpeechStart: () => {
-            if (run.isFinalizing() || !run.isCurrentSession()) return
-            run.markSpeechDetected(performance.now())
-            run.armNoSpeechTimer()
-          },
-          onSpeechEnd: async () => {
-            // The detector's ceiling was reached. turnEnd may already have
-            // finalized earlier from the partial text; finalize is idempotent.
-            if (run.isFinalizing() || !run.isCurrentSession()) return
-            void run.finalize(params.ti('voice.pipeline.paraformer_silence_finalize'))
-          },
-          onFrameProcessed: (speechProbability) => {
-            if (!run.isCurrentSession() || run.isFinalizing()) return
-            params.setSpeechLevelValue(speechProbability)
-            if (speechProbability >= 0.3) {
-              run.markSpeechDetected(performance.now())
-            }
-          },
-          onMisfire: () => {
-            // Very short noise burst, not real speech — ignore
-          },
-        }, params.currentSettings.vadSensitivity, {
-          // Streaming partials let turnEnd finish before this ceiling; without
-          // this override a trailing "然后..." would still cut at the preset.
-          maxSilenceMs: turnEndMaxSilenceMs(baseSilenceMs),
-        })
-        await vadDetector.start()
-      } catch (vadError) {
-        console.warn('[Paraformer] Silero VAD unavailable, speech end detection will rely on Paraformer endpoints only', vadError)
-        vadDetector = null
-      }
-
-      // ── Paraformer streaming ASR for transcription ──────────────────────
+    startSession: (run, handlers) => {
+      handlers.signal.addEventListener('abort', discardDetector, { once: true })
       return startParaformerStream({
+        signal: handlers.signal,
+        prepareDetector: async (sharedStream) => {
+          try {
+            vadDetector = await createVoiceActivityDetector({
+              onSpeechStart: () => {
+                if (run.isFinalizing() || !run.isCurrentSession()) return
+                run.markSpeechDetected(performance.now())
+                run.armNoSpeechTimer()
+              },
+              onSpeechEnd: async () => {
+                // The detector's ceiling was reached. turnEnd may already have
+                // finalized earlier from the partial text; finalize is idempotent.
+                if (run.isFinalizing() || !run.isCurrentSession()) return
+                void run.finalize(params.ti('voice.pipeline.paraformer_silence_finalize'))
+              },
+              onFrameProcessed: (speechProbability) => {
+                if (!run.isCurrentSession() || run.isFinalizing()) return
+                params.setSpeechLevelValue(speechProbability)
+                if (speechProbability >= 0.3) {
+                  run.markSpeechDetected(performance.now())
+                }
+              },
+              onMisfire: () => {
+                // Very short noise burst, not real speech — ignore
+              },
+            }, params.currentSettings.vadSensitivity, {
+              // Streaming partials let turnEnd finish before this ceiling; without
+              // this override a trailing "然后..." would still cut at the preset.
+              sharedStream,
+              maxSilenceMs: turnEndMaxSilenceMs(baseSilenceMs),
+            })
+            if (handlers.signal.aborted) return discardDetector()
+            await vadDetector.start()
+          } catch (vadError) {
+            console.warn('[Paraformer] Silero VAD unavailable, speech end detection will rely on Paraformer endpoints only', vadError)
+            discardDetector()
+          }
+        },
         onPartial: (text) => {
           if (run.isFinalizing() || !run.isCurrentSession()) return
           latestPartial = text
@@ -159,18 +166,7 @@ export async function startParaformerConversation(
     maxDurationFinalize: () => ({
       detail: params.ti('voice.pipeline.paraformer_max_duration'),
     }),
-    cleanupOnError: () => {
-      params.paraformerSessionRef.current?.abort()
-      params.paraformerSessionRef.current = null
-
-      // If startParaformerStream threw after createVoiceActivityDetector
-      // already started, the detector's mic + AudioContext would leak
-      // because the ref assignment hadn't happened yet.
-      if (vadDetector) {
-        void vadDetector.destroy().catch(() => { log.debug('VAD detector teardown failed after start error', { errorPresent: true }) })
-        vadDetector = null
-      }
-    },
+    cleanupOnError: discardDetector,
   }
 
   await runStreamingAsrConversation(params, adapter)

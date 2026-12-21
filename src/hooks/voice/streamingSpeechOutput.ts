@@ -49,7 +49,8 @@ import { addActiveStreamingController, removeActiveStreamingController } from '.
 // while the tool runs. The filler "let me check" is synthesized once per
 // voice/mood/language and replayed from this cache on later tool bursts.
 const FILLER_AUDIO_CACHE_LIMIT = 24
-const fillerAudioCache = new Map<string, { samples: number[]; sampleRate: number }>()
+const MAX_FILLER_SAMPLES = 48_000 * 2
+const fillerAudioCache = new Map<string, { samples: Float32Array; sampleRate: number }>()
 
 function fillerCacheKey(settings: AppSettings, style: SegmentVoiceStyle | null | undefined) {
   return JSON.stringify([
@@ -70,7 +71,7 @@ function cacheFillerAudio(key: string, entry: { samples: number[]; sampleRate: n
     const oldest = fillerAudioCache.keys().next().value
     if (oldest !== undefined) fillerAudioCache.delete(oldest)
   }
-  fillerAudioCache.set(key, entry)
+  fillerAudioCache.set(key, { samples: Float32Array.from(entry.samples), sampleRate: entry.sampleRate })
 }
 
 export type StreamingSpeechOutputOptions = {
@@ -298,8 +299,12 @@ export function createStreamingSpeechOutputController(
       if (fillerSegmentIndices.has(segmentIndex)) {
         if (fillerCapture && fillerCapture.segmentIndex === segmentIndex) {
           if (event.sampleRate > 0) fillerCapture.sampleRate = event.sampleRate
-          for (const sample of event.samples) fillerCapture.samples.push(sample)
-          if (event.isFinal) cacheCapturedFiller(segmentIndex)
+          if (fillerCapture.samples.length + event.samples.length > MAX_FILLER_SAMPLES) {
+            fillerCapture = null
+          } else {
+            for (const sample of event.samples) fillerCapture.samples.push(sample)
+            if (event.isFinal) cacheCapturedFiller(segmentIndex)
+          }
         }
 
         pendingAudioAppends += 1
@@ -345,13 +350,7 @@ export function createStreamingSpeechOutputController(
       // Filler segments only feed the audio cache; their text and duration must
       // not participate in reply playback accounting.
       if (fillerSegmentIndices.has(event.segmentIndex)) {
-        if (
-          fillerCapture
-          && fillerCapture.segmentIndex === event.segmentIndex
-          && fillerCapture.samples.length
-        ) {
-          cacheCapturedFiller(event.segmentIndex)
-        }
+        cacheCapturedFiller(event.segmentIndex)
         return
       }
 

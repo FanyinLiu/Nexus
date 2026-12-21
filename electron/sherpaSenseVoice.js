@@ -7,20 +7,7 @@
  * the user finishes speaking — extremely fast (70ms for 10s audio).
  */
 
-import path from 'node:path'
-import fs from 'node:fs'
-import { createRequire } from 'node:module'
-import { findModelDir, getPrimaryModelsDir } from './services/modelPaths.js'
-
-let sherpa = null
-try {
-  const require = createRequire(import.meta.url)
-  sherpa = require('sherpa-onnx-node')
-} catch {
-  console.warn('[SenseVoice] sherpa-onnx-node not available')
-}
-
-const SAMPLE_RATE = 16000
+import { SAMPLE_RATE, SpeechRecognizer } from './services/speechRecognizer.js'
 
 // SenseVoice emits inline tags like `<|zh|><|HAPPY|><|Speech|><|woitn|>...`.
 // We strip every tag from the user-facing text but first capture the
@@ -51,115 +38,30 @@ function parseSenseVoiceOutput(raw) {
   return { text, voiceEmotion }
 }
 
-// SenseVoice model directory candidates
-const SENSEVOICE_CANDIDATES = [
-  {
-    id: 'sensevoice-zh-en-ja-ko-yue',
-    directory: 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17',
-    files: {
-      model: 'model.int8.onnx',
-      tokens: 'tokens.txt',
-    },
-  },
-  {
-    // Legacy directory name (backward compatibility)
-    id: 'sensevoice-zh-en',
-    directory: 'sherpa-onnx-sense-voice-zh-en-2024-07-17',
-    files: {
-      model: 'model.int8.onnx',
-      tokens: 'tokens.txt',
-    },
-  },
-  {
-    id: 'sensevoice-small',
-    directory: 'sensevoice-small',
-    files: {
-      model: 'model.int8.onnx',
-      tokens: 'tokens.txt',
-    },
-  },
-]
-
-class SherpaSenseVoiceService {
+class SherpaSenseVoiceService extends SpeechRecognizer {
   constructor() {
-    this.recognizer = null
-    this.initialized = false
-    this.activeModelId = null
-    this._audioBuffer = []
+    super([
+      ['sensevoice-zh-en-ja-ko-yue', 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17'],
+      ['sensevoice-zh-en', 'sherpa-onnx-sense-voice-zh-en-2024-07-17'],
+      ['sensevoice-small', 'sensevoice-small'],
+    ], { model: 'model.int8.onnx' }, (sherpa, files, config) => new sherpa.OfflineRecognizer({
+      featConfig: { sampleRate: SAMPLE_RATE, featureDim: 80 },
+      modelConfig: { ...config, senseVoice: { model: files.model, useInverseTextNormalization: 1 } },
+    }))
+    this._audioBuffer = null
     this._totalSamples = 0
   }
 
-  isAvailable() {
-    if (!sherpa) return false
-    return this._findModel() !== null
-  }
-
   getStatus() {
-    const model = this._findModel()
-    const installState = !sherpa
-      ? 'engine-missing'
-      : model
-        ? 'installed'
-        : 'not-installed'
-    return {
-      installed: sherpa !== null,
-      modelFound: model !== null,
-      installState,
-      modelsDir: getPrimaryModelsDir(),
-      currentModelId: this.activeModelId,
-    }
-  }
-
-  _findModel() {
-    for (const candidate of SENSEVOICE_CANDIDATES) {
-      const dir = findModelDir(candidate.directory)
-      if (!dir) continue
-      const allExist = Object.values(candidate.files).every(f =>
-        fs.existsSync(path.join(dir, f)),
-      )
-      if (allExist) return { ...candidate, dir }
-    }
-    return null
-  }
-
-  init() {
-    if (this.initialized && this.recognizer) return true
-    if (!sherpa) return false
-
-    const model = this._findModel()
-    if (!model) return false
-
-    try {
-      const config = {
-        featConfig: { sampleRate: SAMPLE_RATE, featureDim: 80 },
-        modelConfig: {
-          senseVoice: {
-            model: path.join(model.dir, model.files.model),
-            useInverseTextNormalization: 1,
-          },
-          tokens: path.join(model.dir, model.files.tokens),
-          numThreads: 2,
-          debug: 0,
-          provider: 'cpu',
-        },
-      }
-
-      this.recognizer = new sherpa.OfflineRecognizer(config)
-      this.initialized = true
-      this.activeModelId = model.id
-      console.info('[SenseVoice] Recognizer initialized with', model.id)
-      return true
-    } catch (error) {
-      console.error('[SenseVoice] Init failed:', error)
-      this.recognizer = null
-      this.initialized = false
-      return false
-    }
+    const status = super.getStatus()
+    const installState = !status.installed ? 'engine-missing' : status.modelFound ? 'installed' : 'not-installed'
+    return { ...status, installState }
   }
 
   /** Start accumulating audio for a new utterance. */
   startStream() {
     if (!this.init()) return false
+    this.idle.cancel()
     this._audioBuffer = []
     this._totalSamples = 0
     return true
@@ -167,7 +69,7 @@ class SherpaSenseVoiceService {
 
   /** Feed audio samples (accumulates internally). Returns null — no partial results for offline model. */
   feedAudio(samples) {
-    if (!this.recognizer) return null
+    if (!this._audioBuffer) return null
     const float32 = samples instanceof Float32Array ? samples : new Float32Array(samples)
     this._audioBuffer.push(float32)
     this._totalSamples += float32.length
@@ -176,35 +78,24 @@ class SherpaSenseVoiceService {
 
   /** Process all accumulated audio and return final text + voice emotion. */
   finishStream() {
-    if (!this.recognizer || !this._audioBuffer.length) return { text: '', voiceEmotion: null }
-
-    // Concatenate all audio chunks
-    const fullAudio = new Float32Array(this._totalSamples)
+    const chunks = this._audioBuffer
+    const size = this._totalSamples
+    this.abortStream(!chunks?.length)
+    if (!chunks?.length) return { text: '', voiceEmotion: null }
+    if (chunks.length === 1) return this.transcribe(chunks[0])
+    const audio = new Float32Array(size)
     let offset = 0
-    for (const chunk of this._audioBuffer) {
-      fullAudio.set(chunk, offset)
+    for (const chunk of chunks) {
+      audio.set(chunk, offset)
       offset += chunk.length
     }
-
-    this._audioBuffer = []
-    this._totalSamples = 0
-
-    try {
-      const stream = this.recognizer.createStream()
-      stream.acceptWaveform({ samples: fullAudio, sampleRate: SAMPLE_RATE })
-      this.recognizer.decode(stream)
-      const result = this.recognizer.getResult(stream)
-      const raw = (result?.text || '').trim()
-      return parseSenseVoiceOutput(raw)
-    } catch (error) {
-      console.error('[SenseVoice] Recognition error:', error)
-      return { text: '', voiceEmotion: null }
-    }
+    return this.transcribe(audio)
   }
 
-  /** Transcribe a complete audio buffer at once (one-shot API). */
+  /** Speculative decoding must leave the active recording intact. */
   transcribe(samples, sampleRate = SAMPLE_RATE) {
     if (!this.init()) return { text: '', voiceEmotion: null }
+    if (!this._audioBuffer) this.idle.schedule()
     const float32 = samples instanceof Float32Array ? samples : new Float32Array(samples)
 
     try {
@@ -220,16 +111,15 @@ class SherpaSenseVoiceService {
     }
   }
 
-  abortStream() {
-    this._audioBuffer = []
+  abortStream(retain = true) {
+    if (retain && this.recognizer) this.idle.schedule()
+    this._audioBuffer = null
     this._totalSamples = 0
   }
 
   destroy() {
-    this.abortStream()
-    this.recognizer = null
-    this.initialized = false
-    this.activeModelId = null
+    this.abortStream(false)
+    super.destroy()
   }
 }
 

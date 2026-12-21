@@ -15,19 +15,8 @@
  * process eliminates the whole problem.
  */
 
-import { createRequire } from 'node:module'
+import { getSherpa, speechIdleTimer } from './services/speechDependencies.js'
 import { findStandaloneFile } from './services/modelPaths.js'
-import { createLogger } from './logger.js'
-
-const require = createRequire(import.meta.url)
-const log = createLogger('SherpaVAD')
-
-let sherpa = null
-try {
-  sherpa = require('sherpa-onnx-node')
-} catch {
-  log.warn('sherpa-onnx-node is not installed or failed to load.')
-}
 
 const SAMPLE_RATE = 16000
 const WINDOW_SIZE = 512 // Silero v5 mandatory frame size
@@ -38,38 +27,40 @@ function resolveModelPath() {
 
 class SherpaVadService {
   constructor() {
+    this.idle = speechIdleTimer(() => this.destroy())
     this.vad = null
     this.active = false
     this.modelPath = null
-    // Residual samples that didn't fit into the last 512-sample window.
-    this.residual = new Float32Array(0)
+    this.frame = new Float32Array(WINDOW_SIZE)
+    this.filled = 0
     this.feedCount = 0
     this.prevSpeechState = false
     this.lastSettings = null
   }
 
   isAvailable() {
-    return sherpa !== null && sherpa.Vad && resolveModelPath() !== null
+    return resolveModelPath() !== null && Boolean(getSherpa()?.Vad)
   }
 
   getStatus() {
     return {
-      installed: sherpa !== null && Boolean(sherpa?.Vad),
+      installed: Boolean(getSherpa()?.Vad),
       modelFound: resolveModelPath() !== null,
       active: this.active,
     }
   }
 
   start(options = {}) {
-    if (!sherpa || !sherpa.Vad) {
-      console.error('[SherpaVAD] sherpa-onnx-node Vad class not available')
-      return { ok: false, reason: 'sherpa-onnx-node Vad class unavailable' }
-    }
-
     const modelPath = resolveModelPath()
     if (!modelPath) {
       console.error('[SherpaVAD] silero_vad_v5.onnx not found')
       return { ok: false, reason: 'silero_vad_v5.onnx missing' }
+    }
+
+    const sherpa = getSherpa()
+    if (!sherpa || !sherpa.Vad) {
+      console.error('[SherpaVAD] sherpa-onnx-node Vad class not available')
+      return { ok: false, reason: 'sherpa-onnx-node Vad class unavailable' }
     }
 
     // Bias toward sensitivity — the wakeword is already a positive gate, so
@@ -85,6 +76,7 @@ class SherpaVadService {
     // runs on every voice session boundary.
     const key = `${threshold}:${minSilenceDuration}:${minSpeechDuration}:${maxSpeechDuration}`
     if (this.vad && this.lastSettings === key) {
+      this.idle.cancel()
       this.reset()
       this.active = true
       console.info('[SherpaVAD] reusing existing Vad instance')
@@ -110,7 +102,7 @@ class SherpaVadService {
       }, 30)
       this.modelPath = modelPath
       this.active = true
-      this.residual = new Float32Array(0)
+      this.filled = 0
       this.feedCount = 0
       this.prevSpeechState = false
       this.lastSettings = key
@@ -138,34 +130,23 @@ class SherpaVadService {
       return { speechDetected: false, speechStarted: false, speechEnded: false, segments: [] }
     }
 
-    // Accumulate residual + new samples then slice into fixed 512-sample
-    // windows for Silero v5. Anything that doesn't fit stays for next feed.
-    const merged = new Float32Array(this.residual.length + samples.length)
-    merged.set(this.residual, 0)
-    merged.set(samples, this.residual.length)
-
-    let offset = 0
+    // The native call copies synchronously. Reuse a V8-owned frame at
+    // byte offset zero even when the IPC chunk is an offset view.
     let windowsProcessed = 0
-    while (merged.length - offset >= WINDOW_SIZE) {
-      // IMPORTANT: pass a fresh V8-owned Float32Array, not a subarray view.
-      // Node 24+ rejects external buffers across the N-API boundary, and
-      // sherpa-onnx-node's acceptWaveform copies the memory region as-is
-      // with no wrapping. Subarray views share the parent ArrayBuffer,
-      // which N-API tags as external — results in silent silence to the
-      // Silero graph (no error, just zeros).
-      const window = new Float32Array(WINDOW_SIZE)
-      for (let i = 0; i < WINDOW_SIZE; i += 1) {
-        window[i] = merged[offset + i]
-      }
+    for (let offset = 0; offset < samples.length;) {
+      const count = Math.min(WINDOW_SIZE - this.filled, samples.length - offset)
+      this.frame.set(samples.subarray(offset, offset + count), this.filled)
+      offset += count
+      this.filled += count
+      if (this.filled < WINDOW_SIZE) break
+      this.filled = 0
       try {
-        this.vad.acceptWaveform(window)
+        this.vad.acceptWaveform(this.frame)
         windowsProcessed += 1
       } catch (error) {
         console.error('[SherpaVAD] acceptWaveform threw:', error)
       }
-      offset += WINDOW_SIZE
     }
-    this.residual = merged.slice(offset)
 
     // sherpa-onnx-node exposes `isDetected()`, not `isSpeechDetected()`.
     // Calling the wrong name returned undefined → Boolean(undefined)=false
@@ -182,27 +163,7 @@ class SherpaVadService {
       console.info('[SherpaVAD] speech ended, draining segments...')
     }
 
-    // Drain completed segments. Pass `enableExternalBuffer=false` to
-    // front() for the same Node 24+ reason as above.
-    const segments = []
-    try {
-      while (this.vad.isEmpty && this.vad.isEmpty() === false) {
-        const segment = this.vad.front(false)
-        if (segment && segment.samples) {
-          // Explicitly copy into a V8-owned buffer before it crosses the
-          // IPC structured-clone boundary.
-          const copy = new Float32Array(segment.samples.length)
-          for (let i = 0; i < segment.samples.length; i += 1) {
-            copy[i] = segment.samples[i]
-          }
-          segments.push(copy)
-          console.info('[SherpaVAD] popped segment', { length: copy.length })
-        }
-        this.vad.pop()
-      }
-    } catch (error) {
-      console.error('[SherpaVAD] segment drain threw:', error)
-    }
+    const segments = this.drainSegments()
 
     this.feedCount += 1
     if (this.feedCount % 50 === 0) {
@@ -225,9 +186,22 @@ class SherpaVadService {
   /** Flush any in-flight segment without destroying the Vad instance. */
   flush() {
     if (!this.vad) return []
+    try {
+      if (this.filled) {
+        this.frame.fill(0, this.filled)
+        this.filled = 0
+        this.vad.acceptWaveform(this.frame)
+      }
+      this.vad.flush?.()
+    } catch (error) {
+      console.error('[SherpaVAD] flush threw:', error)
+    }
+    return this.drainSegments()
+  }
+
+  drainSegments() {
     const segments = []
     try {
-      this.vad.flush?.()
       while (this.vad.isEmpty && this.vad.isEmpty() === false) {
         const segment = this.vad.front(false)
         if (segment && segment.samples) {
@@ -236,7 +210,7 @@ class SherpaVadService {
         this.vad.pop()
       }
     } catch (error) {
-      console.error('[SherpaVAD] flush threw:', error)
+      console.error('[SherpaVAD] segment drain threw:', error)
     }
     return segments
   }
@@ -248,19 +222,22 @@ class SherpaVadService {
     } catch (error) {
       console.warn('[SherpaVAD] reset threw:', error)
     }
-    this.residual = new Float32Array(0)
+    this.filled = 0
     this.prevSpeechState = false
   }
 
-  stop() {
+  stop(retain = true) {
+    if (retain && this.vad) this.idle.schedule()
     this.active = false
     this.prevSpeechState = false
-    this.residual = new Float32Array(0)
+    this.frame.fill(0)
+    this.filled = 0
     console.info('[SherpaVAD] stopped')
   }
 
   destroy() {
-    this.stop()
+    this.stop(false)
+    this.idle.cancel()
     if (this.vad) {
       try {
         this.vad.free?.()

@@ -85,67 +85,12 @@ function applyFadeInInPlace(samples, sampleRate, fadeInMs) {
   }
 }
 
-function applyFadeOutInPlace(samples, sampleRate, fadeOutMs) {
-  const fadeSampleCount = Math.min(
-    samples.length,
-    Math.max(0, Math.round(sampleRate * (fadeOutMs / 1000))),
-  )
-
-  if (fadeSampleCount <= 1) {
-    return
-  }
-
-  const startIndex = samples.length - fadeSampleCount
-  for (let index = 0; index < fadeSampleCount; index += 1) {
-    const gain = 1 - (index / (fadeSampleCount - 1))
-    samples[startIndex + index] *= gain
-  }
-}
-
-export function enhanceSpeechSamples(
-  inputSamples,
-  sampleRate,
-  options = {},
-) {
-  const sourceSamples = inputSamples instanceof Float32Array
-    ? inputSamples
-    : new Float32Array(inputSamples ?? [])
-  const processedSamples = new Float32Array(sourceSamples)
-
-  if (!processedSamples.length) {
-    return processedSamples
-  }
-
-  removeDcOffsetInPlace(processedSamples)
-
-  if (options.normalizePeak !== false) {
-    normalizePeakInPlace(
-      processedSamples,
-      Number.isFinite(options.targetPeak) ? options.targetPeak : DEFAULT_TARGET_PEAK,
-    )
-  }
-
-  applyFadeInInPlace(
-    processedSamples,
-    sampleRate,
-    Number.isFinite(options.fadeInMs) ? options.fadeInMs : 10,
-  )
-  applyFadeOutInPlace(
-    processedSamples,
-    sampleRate,
-    Number.isFinite(options.fadeOutMs) ? options.fadeOutMs : 6,
-  )
-
-  const prependSilenceMs = Number.isFinite(options.prependSilenceMs)
-    ? Math.max(0, options.prependSilenceMs)
-    : 18
-  const silenceSampleCount = Math.round(sampleRate * (prependSilenceMs / 1000))
-
-  if (silenceSampleCount <= 0) {
-    return processedSamples
-  }
-
-  const output = new Float32Array(silenceSampleCount + processedSamples.length)
-  output.set(processedSamples, silenceSampleCount)
-  return output
+// The decoder owns this PCM. Apply the lead-in only once per utterance.
+// Fading every segment out would swallow words at punctuation boundaries.
+export function prepareSpeechInPlace(samples, sampleRate, first, streaming) {
+  removeDcOffsetInPlace(samples)
+  if (!streaming) normalizePeakInPlace(samples)
+  if (!first) return 0
+  applyFadeInInPlace(samples, sampleRate, 12)
+  return Math.round(sampleRate * 0.018)
 }
