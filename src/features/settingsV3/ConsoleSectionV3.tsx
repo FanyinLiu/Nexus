@@ -104,7 +104,7 @@ export const ConsoleSectionV3 = memo(function ConsoleSectionV3({
   const clusters = buildConsoleEventClusters(debugConsoleEvents).slice(0, 10)
   const runtime = getCoreRuntime()
   const budget = runtime.costTracker.status()
-  const callCount = runtime.costTracker.listEntries().length
+  const callCount = runtime.costTracker.entryCount
   const enabledReminders = reminderTasks.filter((task) => task.enabled)
   const nextReminder = enabledReminders.find((task) => task.nextRunAt)
   const voiceLabel = formatVoiceStateLabel(voiceState, uiLanguage)

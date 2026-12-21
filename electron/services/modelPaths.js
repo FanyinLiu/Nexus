@@ -15,11 +15,13 @@
 
 import path from 'node:path'
 import fs from 'node:fs'
+import { createLogger } from '../logger.js'
 import { loadElectron } from './loadElectron.js'
 
 // Loaded this way so a unit test can import the model manager without
 // Electron. These helpers still run only inside the app.
 const app = loadElectron()?.app
+const log = createLogger('voice.models')
 
 export function getUserModelsRoot() {
   return path.join(app.getPath('userData'), 'sherpa-models')
@@ -35,14 +37,26 @@ export function getModelsRoots() {
   return [getUserModelsRoot(), getBundledModelsRoot()]
 }
 
+/** @param {string} file */
+export function isModelFile(file) {
+  try {
+    const stat = fs.statSync(file, { throwIfNoEntry: false })
+    return stat && stat.isFile() && stat.size > 0
+  } catch {
+    // A broken or inaccessible install must not mask the next candidate.
+    log.warn('Cannot inspect an installed model file')
+    return false
+  }
+}
+
 /**
  * Find an existing model subdirectory by name across all roots.
  * Returns absolute path of the first root that contains the directory, or null.
  */
-export function findModelDir(dirName) {
+export function findModelDir(dirName, required = []) {
   for (const root of getModelsRoots()) {
     const candidate = path.join(root, dirName)
-    if (fs.existsSync(candidate)) return candidate
+    if (fs.existsSync(candidate) && required.every(file => isModelFile(path.join(candidate, file)))) return candidate
   }
   return null
 }
@@ -55,14 +69,14 @@ export function findModelDir(dirName) {
  */
 export function findStandaloneFile(fileName, devRelativePath) {
   const userCandidate = path.join(getUserModelsRoot(), fileName)
-  if (fs.existsSync(userCandidate)) return userCandidate
+  if (isModelFile(userCandidate)) return userCandidate
 
   if (app.isPackaged) {
     const packagedCandidate = path.join(process.resourcesPath, fileName)
-    if (fs.existsSync(packagedCandidate)) return packagedCandidate
+    if (isModelFile(packagedCandidate)) return packagedCandidate
   } else if (devRelativePath) {
     const devCandidate = path.join(app.getAppPath(), devRelativePath)
-    if (fs.existsSync(devCandidate)) return devCandidate
+    if (isModelFile(devCandidate)) return devCandidate
   }
 
   return null
