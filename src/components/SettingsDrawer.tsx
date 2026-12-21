@@ -46,8 +46,7 @@ import { SettingsActionBar } from './settingsFields.tsx'
 import type { SettingsHomeActionEntry } from './settingsHomeArchitecture.ts'
 import { applyConnectionTestRepairDraft } from '../features/models/connectionRepair.ts'
 import {
-  clearRecentCompanionCheckInDecision,
-  clearRecentCompanionSummary,
+  clearRecentCompanionData,
 } from '../features/context/index.ts'
 import { buildSettingsSavePayload } from './settingsDrawerHooks/settingsDraftModel.ts'
 import { commitSettingsDraft } from './settingsSaveEffects.ts'
@@ -390,10 +389,7 @@ export function SettingsDrawer({
         const persisted = await onSave(nextDraft, baselineAtSave, options)
         rememberSavedSettings(persisted, nextDraft)
       },
-      onContextAwarenessDisabled: () => {
-        clearRecentCompanionCheckInDecision()
-        clearRecentCompanionSummary()
-      },
+      onContextAwarenessDisabled: clearRecentCompanionData,
     }).catch((error) => {
       setSaveError(true)
       throw error

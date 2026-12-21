@@ -36,6 +36,26 @@ export function register({ clearProactiveInbox } = {}) {
     filePath: resolveLongTermMemoryFilePath(app.getPath('userData')),
   })
   const flushGate = createMemoryFlushAckGate()
+  // Prevent an older atomic rename from overtaking a newer save or clear.
+  let fileQueue = Promise.resolve()
+  /** @template T @param {() => Promise<T>} task */
+  function inOrder(task) {
+    const result = fileQueue.then(task)
+    fileQueue = result.then(() => {}, () => {})
+    return result
+  }
+
+  // A renderer may still be embedding an old snapshot when another window
+  // deletes it. Only a subsequent canonical save can restore a removed ID.
+  /** @type {Set<string>} */
+  const removedIds = new Set()
+  let fileRevision = 0
+  let purgeRevision = 0
+  /** @param {string[]} ids */
+  function retire(ids) {
+    purgeRevision++
+    for (const id of ids) removedIds.add(id)
+  }
 
   // The renderer buffers memory writes for 250 ms; `beforeunload` cannot await
   // the IPC save. Block the first quit so the debounced value lands on disk,
@@ -57,18 +77,41 @@ export function register({ clearProactiveInbox } = {}) {
 
   ipcMain.handle('memory:long-term-load', async (event) => {
     requireTrustedSender(event)
-    return longTermMemoryStore.load()
+    return inOrder(async () => ({ ...await longTermMemoryStore.load(), revision: fileRevision }))
   })
 
   ipcMain.handle('memory:long-term-save', async (event, payload) => {
     requireTrustedSender(event)
     const parsed = validateMemoryLongTermSavePayload(payload)
-    return longTermMemoryStore.save(parsed?.memories ?? [])
+    const revision = purgeRevision
+    return inOrder(async () => {
+      if (parsed.expectedRevision !== undefined && parsed.expectedRevision !== fileRevision) {
+        return { ok: false, count: 0 }
+      }
+      const restore = new Set(parsed.restoreIds)
+      for (const { id } of parsed.memories) {
+        if (typeof id === 'string' && removedIds.has(id) && (!restore.has(id) || revision !== purgeRevision)) {
+          return { ok: false, count: 0 }
+        }
+      }
+      const result = await longTermMemoryStore.save(parsed.memories)
+      if (revision === purgeRevision && restore.size) {
+        for (const { id } of parsed.memories) {
+          if (typeof id === 'string' && restore.has(id)) removedIds.delete(id)
+        }
+      }
+      return { ...result, revision: ++fileRevision }
+    })
   })
 
   ipcMain.handle('memory:long-term-clear', async (event) => {
     requireTrustedSender(event)
-    return longTermMemoryStore.clear()
+    return inOrder(async () => {
+      const { memories } = await longTermMemoryStore.load()
+      retire(memories.flatMap(row => row && typeof row === 'object' && 'id' in row
+        && typeof row.id === 'string' ? [row.id] : []))
+      return { ...await longTermMemoryStore.clear(), revision: ++fileRevision }
+    })
   })
 
   // Chromium keeps removed localStorage values in LevelDB tombstones. Only the
@@ -84,15 +127,17 @@ export function register({ clearProactiveInbox } = {}) {
     requireTrustedSender(event)
     payload = validateMemoryVectorIndexPayload(payload)
     const { id, content, embedding, layer, model } = payload ?? {}
+    if (removedIds.has(id)) return { ok: false }
     await memoryVectorStore.indexMemory(id, content, embedding, layer, model)
     return { ok: true }
   })
 
   ipcMain.handle('memory:vector-index-batch', async (event, payload) => {
     requireTrustedSender(event)
-    payload = validateMemoryVectorIndexBatchPayload(payload)
-    await memoryVectorStore.indexBatch(payload)
-    return { ok: true, count: payload.length }
+    const batch = validateMemoryVectorIndexBatchPayload(payload)
+    const accepted = removedIds.size ? batch.filter(row => !removedIds.has(row.id)) : batch
+    if (accepted.length) await memoryVectorStore.indexBatch(accepted)
+    return { ok: accepted.length === batch.length, count: accepted.length }
   })
 
   ipcMain.handle('memory:vector-search', async (event, payload) => {
@@ -106,9 +151,11 @@ export function register({ clearProactiveInbox } = {}) {
     requireTrustedSender(event)
     payload = validateMemoryRemovePayload(payload)
     if (Array.isArray(payload?.ids)) {
+      retire(payload.ids)
       const count = await memoryVectorStore.removeMemories(payload.ids)
       return { ok: true, count }
     }
+    if (payload?.id) retire([payload.id])
     const deleted = await memoryVectorStore.removeMemory(String(payload?.id ?? ''))
     return { ok: deleted }
   })
@@ -121,6 +168,7 @@ export function register({ clearProactiveInbox } = {}) {
   ipcMain.handle('memory:clear-user-data', async (event, payload) => {
     requireTrustedSender(event)
     const parsed = validateMemoryClearUserDataPayload(payload)
+    retire(parsed.ids ?? [])
     const cleared = await clearMemoryUserData({
       userDataPath: app.getPath('userData'),
       needles: parsed?.needles ?? [],

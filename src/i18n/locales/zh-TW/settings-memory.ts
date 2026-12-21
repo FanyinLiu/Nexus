@@ -136,6 +136,7 @@ export const zhTWSettingsMemory = {
   'settings.memory.context.transparency_model_blocked_paused': '陪伴連續性已暫停；已有摘要留在本機，不會進入模型。',
   'settings.memory.context.transparency_model_blocked_no_observation': '暫無近期摘要，因此沒有內容會進入模型。',
   'settings.memory.context.transparency_storage': '產生相應資訊時，本機儲存可能短期包含粗略的陪伴摘要、最近一次保持安靜或提供輕量問候的本機決定，以及最少的工作期間／到期標記；不保存原始視窗標題、螢幕截圖、剪貼簿文字或原始訊號。',
+  'settings.memory.context.clear_recent_failed': '部分資料可能仍保存在本機。請再次點選清理。',
   'settings.memory.context.clear_recent_summary': '清理近期陪伴資料',
   'settings.memory.context.recent_summary_row': '最近陪伴摘要',
   'settings.memory.context.recent_summary_status_present': '已記錄',

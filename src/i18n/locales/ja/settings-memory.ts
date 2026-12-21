@@ -136,6 +136,7 @@ export const jaSettingsMemory = {
   'settings.memory.context.transparency_model_blocked_paused': '寄り添いの連続性を一時停止中です。既存の要約はローカルに残り、モデルには渡りません。',
   'settings.memory.context.transparency_model_blocked_no_observation': '最近の要約がないため、モデルに渡る内容はありません。',
   'settings.memory.context.transparency_storage': '該当する情報がある場合、ローカルには寄り添いの粗い要約、最近のローカル判断、最小限のセッション・期限管理情報が短期間保存されることがあります。生のウィンドウタイトル、スクリーンショット、クリップボード本文、元のシグナルは保存しません。',
+  'settings.memory.context.clear_recent_failed': '一部のデータが端末に残っている可能性があります。もう一度消去してください。',
   'settings.memory.context.clear_recent_summary': '最近の寄り添いデータを消去',
   'settings.memory.context.recent_summary_row': '最近の寄り添い要約',
   'settings.memory.context.recent_summary_status_present': '記録済み',

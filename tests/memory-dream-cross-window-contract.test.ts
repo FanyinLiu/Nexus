@@ -179,8 +179,10 @@ test('Dream history remains capped at ten results', () => {
 
 test('Dream log uses Web Locks with a Promise fallback and atomic mutation boundaries', () => {
   assert.match(dreamLogStateSource, /DREAM_LOG_MUTATION_LOCK_NAME/)
-  assert.equal(dreamLogStateSource.includes('lockManager?.request'), true)
-  assert.match(dreamLogStateSource, /fallbackQueue/)
+  assert.match(dreamLogStateSource, /createMutationLock\(DREAM_LOG_MUTATION_LOCK_NAME\)/)
+  const lockSource = readSource(join(ROOT, 'src/lib/mutationLock.ts'))
+  assert.equal(lockSource.includes('lockManager?.request'), true)
+  assert.match(lockSource, /fallbackQueue/)
   assert.match(dreamLogStateSource, /const latest = readLatest\(\)[\s\S]*?const next = mutate\(latest\)[\s\S]*?write\(next\)[\s\S]*?apply\(next\)/)
   assert.match(source, /const latestDreamLog = await readLatestDreamLog\(\)[\s\S]*?shouldRunDream\(latestDreamLog, settings\)[\s\S]*?const startedSessionsSinceDream/)
   assert.match(source, /const dreamStartPendingRef = useRef\(false\)/)

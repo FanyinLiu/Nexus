@@ -1,4 +1,10 @@
-type FeatureExtractor = (input: string, options?: Record<string, unknown>) => Promise<unknown>
+import { normalizeVector } from '../../lib/normalize.ts'
+import { createIdleResource } from '../../lib/idleResource.ts'
+
+type FeatureExtractor = {
+  (input: string, options?: Record<string, unknown>): Promise<unknown>
+  dispose(): Promise<void>
+}
 
 /**
  * Object shape transformers.js accepts for `env.backends.onnx.wasm.wasmPaths`.
@@ -19,9 +25,6 @@ type TransformersEnvLike = {
     }
   }
 }
-
-let activeModel = ''
-let featureExtractorPromise: Promise<FeatureExtractor> | null = null
 
 /**
  * Build the local ORT WASM paths served from `public/vendor/ort`.
@@ -68,21 +71,9 @@ export function configureLocalTransformersOnnxRuntime(
   return true
 }
 
-function normalizeVector(values: ArrayLike<number>) {
-  const raw = Array.from(values, (value) => Number(value) || 0)
-  const magnitude = Math.hypot(...raw)
-
-  if (!magnitude) {
-    return raw
-  }
-
-  return raw.map((value) => value / magnitude)
-}
-
 function extractTensorData(output: unknown): number[] {
   if (Array.isArray(output)) {
-    const flattened = output.flat(Number.POSITIVE_INFINITY) as Array<unknown>
-    return normalizeVector(flattened.map((value) => Number(value) || 0))
+    return normalizeVector(output.flat(Number.POSITIVE_INFINITY))
   }
 
   if (
@@ -99,34 +90,25 @@ function extractTensorData(output: unknown): number[] {
   return []
 }
 
-async function getFeatureExtractor(model: string) {
-  if (!featureExtractorPromise || activeModel !== model) {
-    activeModel = model
-    featureExtractorPromise = import('@huggingface/transformers')
-      .then((module) => {
-        configureLocalTransformersOnnxRuntime(module.env, resolvePublicBaseUrl())
-        const createPipeline = module.pipeline as unknown as (
-          task: string,
-          requestedModel: string,
-        ) => Promise<FeatureExtractor>
-
-        return createPipeline('feature-extraction', model)
-      })
-  }
-
-  return featureExtractorPromise
-}
+const extractors = createIdleResource<FeatureExtractor>(async model => {
+  const module = await import('@huggingface/transformers')
+  configureLocalTransformersOnnxRuntime(module.env, resolvePublicBaseUrl())
+  return await module.pipeline('feature-extraction', model) as unknown as FeatureExtractor
+}, extractor => extractor.dispose(), 5 * 60_000)
 
 export async function warmupRemoteMemoryVectorModel(model: string) {
-  await getFeatureExtractor(model)
+  await extractors.run(model, async () => undefined)
 }
 
 export async function embedRemoteMemorySearchText(text: string, model: string) {
-  const extractor = await getFeatureExtractor(model)
-  const output = await extractor(text, {
-    pooling: 'mean',
-    normalize: true,
+  return extractors.run(model, async extractor => {
+    const output = await extractor(text, { pooling: 'mean', normalize: true })
+    try {
+      return extractTensorData(output)
+    } finally {
+      if (output && typeof output === 'object' && 'dispose' in output && typeof output.dispose === 'function') {
+        output.dispose()
+      }
+    }
   })
-
-  return extractTensorData(output)
 }

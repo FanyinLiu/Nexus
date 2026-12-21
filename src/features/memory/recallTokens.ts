@@ -76,10 +76,11 @@ export function recallTokenSet(text: string) {
  * used, so English ranking (and the supersession penalty bands tuned on
  * it) is unchanged; only CJK tokenization differs.
  */
-export function scoreRecallKeywordOverlap(memoryText: string, query: string) {
+export function scoreRecallKeywordOverlap(memoryText: string, query: string | ReadonlySet<string>) {
+  const right = typeof query === 'string' ? recallTokenSet(query) : query
+  if (!right.size) return 0
   const left = recallTokenSet(memoryText)
-  const right = recallTokenSet(query)
-  if (!left.size || !right.size) return 0
+  if (!left.size) return 0
 
   let shared = 0
   const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left]

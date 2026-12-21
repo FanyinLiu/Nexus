@@ -16,6 +16,7 @@ import {
   resolveOllamaEmbedBaseUrl,
   setOllamaEmbedBaseUrl,
 } from '../features/memory/ollamaEmbedding.ts'
+import { markMemoryRestore } from '../features/memory/deletedMemorySession.ts'
 import { commitLongTermMemoryCap } from '../features/memory/memoryCapCommit.ts'
 import {
   isAutoMemoryEmbeddingModel,
@@ -36,7 +37,7 @@ import {
   syncMemoryToLocalData,
   forgetMemorySuppression,
 } from '../lib/index.ts'
-import { purgeClearedMemories, purgeDeletedMemory } from '../lib/storage/purgeMemoryStores.ts'
+import { invalidateReplacedMemories, purgeClearedMemories, purgeDeletedMemory } from '../lib/storage/purgeMemoryStores.ts'
 import { useTranslation } from '../i18n/useTranslation.ts'
 import type {
   AppSettings,
@@ -50,12 +51,6 @@ type UseMemoryParams = {
 }
 
 /** Enough of each row that a remote copy does not write itself back. */
-function memorySyncSignature(items: readonly MemoryItem[]): string {
-  return items.map((item) => (
-    `${item.id}:${item.updatedAt ?? ''}:${item.status ?? ''}:${item.loopStatus ?? ''}:${item.loopDueAt ?? ''}:${item.loopPlace ?? ''}:${item.loopKeyPoint ?? ''}:${item.content.length}`
-  )).join('|')
-}
-
 export function useMemory({ settings }: UseMemoryParams) {
   const { t } = useTranslation()
   const [memories, setMemories] = useState<MemoryItem[]>(() => applyLongTermMemoryCap(loadMemories()).kept)
@@ -95,8 +90,7 @@ export function useMemory({ settings }: UseMemoryParams) {
     memoriesRef.current = memories
   }, [memories])
 
-  const memoriesSaveSkipRef = useRef(true)
-  const lastSavedMemorySignatureRef = useRef('')
+  const syncedMemoriesRef = useRef(memories)
   const dailyMemoriesSaveSkipRef = useRef(true)
 
   useEffect(() => {
@@ -104,14 +98,12 @@ export function useMemory({ settings }: UseMemoryParams) {
   }, [dailyMemories])
 
   useEffect(() => {
-    const signature = memorySyncSignature(memories)
-    if (memoriesSaveSkipRef.current) {
-      memoriesSaveSkipRef.current = false
-      lastSavedMemorySignatureRef.current = signature
-      return
-    }
-    if (signature === lastSavedMemorySignatureRef.current) return
-    lastSavedMemorySignatureRef.current = signature
+    // Only suppress the hydrated or remote snapshot. React may batch a
+    // local edit into the same render as an incoming update.
+    const previous = syncedMemoriesRef.current
+    syncedMemoriesRef.current = memories
+    if (previous === memories || (previous.length === memories.length
+      && memories.every((item, index) => item === previous[index]))) return
     saveMemories(memories)
   }, [memories])
 
@@ -420,6 +412,7 @@ export function useMemory({ settings }: UseMemoryParams) {
     }
 
     const importedArchive = parseMemoryArchive(result.content)
+    for (const memory of importedArchive.memories) markMemoryRestore(memory.id)
     memoriesRef.current = importedArchive.memories
     dailyMemoriesRef.current = importedArchive.dailyMemories
     setMemories(importedArchive.memories)
@@ -436,8 +429,8 @@ export function useMemory({ settings }: UseMemoryParams) {
   }, [t])
 
   const applyRemoteMemories = useCallback((next: MemoryItem[]) => {
-    memoriesSaveSkipRef.current = true
-    lastSavedMemorySignatureRef.current = memorySyncSignature(next)
+    invalidateReplacedMemories(memoriesRef.current, next)
+    syncedMemoriesRef.current = next
     memoriesRef.current = next
     setMemories(next)
   }, [])

@@ -8,7 +8,7 @@
 import { readFile, writeFile, mkdir, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { app } from 'electron'
-import { Bm25Index } from './bm25Search.js'
+import { createKeywordSearch } from './bm25Search.js'
 import { createAsyncJsonFileStore } from './jsonFileStore.js'
 
 const SKILLS_DIR = 'skills'
@@ -31,8 +31,11 @@ const USER_DATA_DISPLAY_ROOT = 'app-user-data'
 /** @type {SkillIndexEntry[]} */
 let _entries = []
 let _loaded = false
-const _bm25 = new Bm25Index()
-let _bm25Dirty = true
+const keywords = createKeywordSearch(() => _entries.map(e => ({
+  id: e.id,
+  content: `${e.title} ${e.trigger} ${e.summary}`,
+  layer: 'skill',
+})))
 
 // Serialise mutating operations so concurrent IPC calls (two saveSkill, or
 // saveSkill + removeSkill, etc.) don't interleave their read-modify-write of
@@ -78,22 +81,12 @@ async function ensureLoaded() {
   _entries = await indexStore.ensureLoaded()
 
   _loaded = true
-  _bm25Dirty = true
+  keywords.invalidate()
 }
 
 async function saveIndex() {
   await mkdir(getSkillsDir(), { recursive: true })
   await indexStore.save()
-}
-
-function ensureBm25() {
-  if (!_bm25Dirty) return
-  _bm25.build(_entries.map((e) => ({
-    id: e.id,
-    content: `${e.title} ${e.trigger} ${e.summary}`,
-    layer: 'skill',
-  })))
-  _bm25Dirty = false
 }
 
 export function saveSkill(id, title, trigger, summary, markdownContent) {
@@ -122,6 +115,7 @@ async function _saveSkill(id, title, trigger, summary, markdownContent) {
     _entries.push(entry)
   }
 
+  keywords.invalidate()
   // Write file first — eviction must not delete the just-saved entry
   await writeFile(getSkillPath(id), markdownContent)
 
@@ -135,20 +129,18 @@ async function _saveSkill(id, title, trigger, summary, markdownContent) {
       return Date.parse(b.createdAt) - Date.parse(a.createdAt)
     })
     const removed = _entries.splice(MAX_SKILLS)
+    keywords.invalidate()
     for (const r of removed) {
       await unlink(getSkillPath(r.id)).catch(() => {})
     }
   }
-  _bm25Dirty = true
   await saveIndex()
   return entry
 }
 
 export async function searchSkills(query, limit = 3) {
   await ensureLoaded()
-  ensureBm25()
-
-  const results = _bm25.search(query, { limit, threshold: 0.3 })
+  const results = await keywords.search(query, { limit, threshold: 0.3 })
   const matched = []
 
   for (const r of results) {
@@ -204,7 +196,7 @@ export function removeSkill(id) {
     if (index < 0) return false
 
     _entries.splice(index, 1)
-    _bm25Dirty = true
+    keywords.invalidate()
     await unlink(getSkillPath(id)).catch(() => {})
     await saveIndex()
     return true

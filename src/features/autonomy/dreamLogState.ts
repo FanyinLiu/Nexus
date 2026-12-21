@@ -1,8 +1,9 @@
+import { createMutationLock, type MutationLock } from '../../lib/mutationLock.ts'
 import type { MemoryDreamLog, MemoryDreamResult } from '../../types'
 
 const DREAM_LOG_MUTATION_LOCK_NAME = 'nexus:autonomy:dream-log:mutation'
 
-export type DreamLogLock = <T>(work: () => Promise<T> | T) => Promise<T>
+export type DreamLogLock = MutationLock
 export type DreamLogMutation = (latest: MemoryDreamLog) => MemoryDreamLog
 
 function isMemoryDreamResult(value: unknown): value is MemoryDreamResult {
@@ -35,35 +36,7 @@ export function parseDreamLogSnapshot(value: unknown): MemoryDreamLog | null {
   }
 }
 
-type NavigatorWithLocks = Navigator & {
-  locks?: {
-    request<T>(name: string, callback: () => Promise<T> | T): Promise<T>
-  }
-}
-
-let fallbackQueue: Promise<void> = Promise.resolve()
-
-function withFallbackDreamLogLock<T>(work: () => Promise<T> | T): Promise<T> {
-  const previous = fallbackQueue
-  let release!: () => void
-  fallbackQueue = new Promise<void>((resolve) => {
-    release = resolve
-  })
-
-  return previous.then(work).finally(release)
-}
-
-const withDreamLogMutationLock: DreamLogLock = <T>(work: () => Promise<T> | T) => {
-  const lockManager = typeof navigator !== 'undefined'
-    ? (navigator as NavigatorWithLocks).locks
-    : undefined
-
-  if (lockManager?.request) {
-    return lockManager.request<T>(DREAM_LOG_MUTATION_LOCK_NAME, async () => work())
-  }
-
-  return withFallbackDreamLogLock(work)
-}
+const withDreamLogMutationLock = createMutationLock(DREAM_LOG_MUTATION_LOCK_NAME)
 
 export function readDreamLogAtomically(
   readLatest: () => MemoryDreamLog,

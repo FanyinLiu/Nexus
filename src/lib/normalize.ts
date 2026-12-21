@@ -83,3 +83,16 @@ export function normalizeNonNegativeInteger(value: unknown): number {
     ? Math.floor(value)
     : 0
 }
+
+/** Copy model-owned data once, then normalize only the owned vector. */
+export function normalizeVector(values: ArrayLike<unknown>): number[] {
+  const result = Array.from(values, value => Number(value) || 0)
+  // Avoid the JS argument limit on unusually wide provider results.
+  const magnitude = result.length <= 16_384
+    ? Math.hypot(...result)
+    : result.reduce((norm, value) => Math.hypot(norm, value), 0)
+  if (magnitude) {
+    for (let i = 0; i < result.length; i++) result[i] /= magnitude
+  }
+  return result
+}

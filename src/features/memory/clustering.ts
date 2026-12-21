@@ -14,7 +14,7 @@ import type { MemoryCluster, MemoryItem } from '../../types'
 const CLUSTER_SIMILARITY_THRESHOLD = 0.25
 const MIN_CLUSTER_SIZE = 2
 const MAX_CLUSTERS = 30
-/** Cap input to avoid O(n⁴) blowup in agglomerative clustering during dream cycles. */
+/** Cap input to avoid excessive work in agglomerative clustering during dream cycles. */
 const MAX_MEMORIES_FOR_CLUSTERING = 500
 
 // ── Tokenization ──────────────────────────────────────────────────────────
@@ -43,6 +43,8 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
 
 type ClusterNode = {
   memberIndices: number[]
+  best: ClusterNode | null
+  score: number
 }
 
 /**
@@ -68,7 +70,7 @@ function averageLinkage(a: ClusterNode, b: ClusterNode, tokenSets: Set<string>[]
 export function clusterMemories(memories: MemoryItem[]): MemoryCluster[] {
   if (memories.length < MIN_CLUSTER_SIZE) return []
 
-  // Cap input size to prevent O(n⁴) performance blowup — keep most recent memories
+  // Cap input size to bound background work — keep most recent memories
   const capped = memories.length > MAX_MEMORIES_FOR_CLUSTERING
     ? memories.slice(-MAX_MEMORIES_FOR_CLUSTERING)
     : memories
@@ -79,35 +81,44 @@ export function clusterMemories(memories: MemoryItem[]): MemoryCluster[] {
   // Initialize each memory as its own cluster
   const nodes: ClusterNode[] = capped.map((_, i) => ({
     memberIndices: [i],
+    best: null,
+    score: CLUSTER_SIMILARITY_THRESHOLD,
   }))
 
-  // Agglomerative merging (average-linkage)
-  let merged = true
-  while (merged) {
-    merged = false
-    let bestSim = CLUSTER_SIMILARITY_THRESHOLD
-    let bestI = -1
-    let bestJ = -1
-
+  // Cache only the best later neighbour per row. After a merge, unchanged
+  // pairs keep their scores. Rescan rows whose winning pair disappeared.
+  // Iterating in input order preserves the original tie break.
+  let left: ClusterNode | undefined
+  let right: ClusterNode | undefined
+  while (true) {
+    let winner: ClusterNode | undefined
     for (let i = 0; i < nodes.length; i++) {
-      for (let j = i + 1; j < nodes.length; j++) {
-        const sim = averageLinkage(nodes[i], nodes[j], tokenSets)
-        if (sim > bestSim) {
-          bestSim = sim
-          bestI = i
-          bestJ = j
+      const row = nodes[i]
+      if (!left || row === left || row.best === left || row.best === right) {
+        row.best = null
+        row.score = CLUSTER_SIMILARITY_THRESHOLD
+        for (let j = i + 1; j < nodes.length; j++) {
+          const score = averageLinkage(row, nodes[j], tokenSets)
+          if (score > row.score) {
+            row.score = score
+            row.best = nodes[j]
+            if (score === 1) break
+          }
+        }
+      } else if (row.memberIndices[0] < left.memberIndices[0]) {
+        const score = averageLinkage(row, left, tokenSets)
+        if (score > row.score || (score === row.score && row.best && left.memberIndices[0] < row.best.memberIndices[0])) {
+          row.score = score
+          row.best = left
         }
       }
+      if (row.best && (!winner || row.score > winner.score)) winner = row
     }
-
-    if (bestI >= 0 && bestJ >= 0) {
-      // Merge j into i
-      nodes[bestI] = {
-        memberIndices: [...nodes[bestI].memberIndices, ...nodes[bestJ].memberIndices],
-      }
-      nodes.splice(bestJ, 1)
-      merged = true
-    }
+    if (!winner?.best) break
+    left = winner
+    right = winner.best
+    left.memberIndices.push(...right.memberIndices)
+    nodes.splice(nodes.indexOf(right), 1)
   }
 
   // Filter and build output

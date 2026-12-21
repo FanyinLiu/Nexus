@@ -1,3 +1,4 @@
+import { invalidateMemoryWork, memoryRevision } from './memoryRevision.ts'
 import type {
   DailyMemoryEntry,
   DailyMemoryStore,
@@ -9,10 +10,11 @@ import type {
 import type { EmotionState } from '../autonomy/emotionModel.ts'
 import {
   getRecentDailyEntries,
+  isRecallableMemory,
   rankDailyEntries,
   rankMemories,
 } from './memory.ts'
-import { scoreRecallKeywordOverlap } from './recallTokens.ts'
+import { recallTokenSet, scoreRecallKeywordOverlap } from './recallTokens.ts'
 import { classifyRecallConfidence, getRecallConfidenceThresholds } from './recallConfidence.ts'
 import {
   MEMORY_RERANK_MODEL_ID,
@@ -135,7 +137,7 @@ function scoreItem<T extends {
   significance?: number
 }>(
   item: T,
-  query: string,
+  query: ReadonlySet<string>,
   mode: MemorySearchMode,
   scores: ScoreMapEntry,
   emotionContext: EmotionContext | null,
@@ -224,7 +226,7 @@ function sortScoredItems<T extends {
   emotionalValence?: MemoryItem['emotionalValence']
 }>(
   items: T[],
-  query: string,
+  query: ReadonlySet<string>,
   mode: MemorySearchMode,
   scoreMap: Map<string, ScoreMapEntry>,
   emotionContext: EmotionContext | null,
@@ -269,7 +271,9 @@ function indexMemoriesToVectorStore<T extends { id: string; content: string }>(
   embeddingModel: string,
   layer: string,
 ) {
-  const job = _indexQueue.then(() => doIndexMemoriesToVectorStore(items, embeddingModel, layer))
+  const revision = memoryRevision
+  const job = _indexQueue.then(() => revision === memoryRevision
+    && doIndexMemoriesToVectorStore(items, embeddingModel, layer))
   const settled = job.catch((err) => {
     console.warn('[memory] Vector index queue job failed:', getRedactedLogErrorMessage(err))
     return false
@@ -295,6 +299,7 @@ function indexLedgerKey(model: string, id: string) {
 
 /** Forget the whole "indexed this session" ledger (memory clear). */
 export function resetMemoryRecallIndexLedger(): void {
+  invalidateMemoryWork()
   indexedThisSession.clear()
 }
 
@@ -302,8 +307,9 @@ export function resetMemoryRecallIndexLedger(): void {
 export function forgetMemoryFromRecallIndexLedger(id: string): void {
   const target = String(id ?? '')
   if (!target) return
+  invalidateMemoryWork()
   const suffix = `\u0000${target}`
-  for (const key of [...indexedThisSession.keys()]) {
+  for (const key of indexedThisSession.keys()) {
     if (key.endsWith(suffix)) indexedThisSession.delete(key)
   }
 }
@@ -315,6 +321,7 @@ async function doIndexMemoriesToVectorStore<T extends { id: string; content: str
 ): Promise<boolean> {
   if (!window.desktopPet?.memoryVectorIndexBatch) return true
 
+  const revision = memoryRevision
   const pending = items.filter((item) => (
     item.content.trim() && indexedThisSession.get(indexLedgerKey(embeddingModel, item.id)) !== item.content
   ))
@@ -328,7 +335,7 @@ async function doIndexMemoriesToVectorStore<T extends { id: string; content: str
     )
     // Never store a fallback vector under another model's slot: if Ollama
     // dropped out, stop and let a later recall index the rest.
-    if (model !== embeddingModel) return false
+    if (revision !== memoryRevision || model !== embeddingModel) return false
 
     const batch = chunk
       .map((item, index) => ({ id: item.id, content: item.content, embedding: embeddings[index] ?? [], layer, model }))
@@ -336,7 +343,8 @@ async function doIndexMemoriesToVectorStore<T extends { id: string; content: str
     if (!batch.length) continue
 
     try {
-      await window.desktopPet.memoryVectorIndexBatch(batch)
+      const result = await window.desktopPet.memoryVectorIndexBatch(batch)
+      if (revision !== memoryRevision || result?.ok === false) return false
       for (const entry of batch) {
         indexedThisSession.set(indexLedgerKey(model, entry.id), entry.content)
       }
@@ -390,6 +398,7 @@ async function buildScoreMap<T extends { id: string; content: string }>(
   query: string,
   requestedModel: string,
 ): Promise<{ scoreMap: Map<string, ScoreMapEntry>; embeddingModel: string }> {
+  const revision = memoryRevision
   // The query decides the embedding space for the whole recall: if Ollama
   // is unavailable it comes back as a local-hash vector, and every memory
   // below is then embedded with the hash too, so vectors always match.
@@ -398,7 +407,7 @@ async function buildScoreMap<T extends { id: string; content: string }>(
     requestedModel,
     'query',
   )
-  if (!queryEmbedding.length) {
+  if (revision !== memoryRevision || !queryEmbedding.length) {
     return { scoreMap: new Map(), embeddingModel }
   }
   const scoreMap = await buildScoreMapForEmbedding(items, query, queryEmbedding, embeddingModel)
@@ -411,6 +420,7 @@ async function buildScoreMapForEmbedding<T extends { id: string; content: string
   queryEmbedding: number[],
   embeddingModel: string,
 ): Promise<Map<string, ScoreMapEntry>> {
+  const revision = memoryRevision
   // Prefer hybrid search (vector + BM25 in main process)
   if (window.desktopPet?.memoryHybridSearch) {
     try {
@@ -422,6 +432,7 @@ async function buildScoreMapForEmbedding<T extends { id: string; content: string
         model: embeddingModel,
       })
 
+      if (revision !== memoryRevision) return new Map()
       const itemIds = new Set(items.map((item) => item.id))
       const scoreMap = new Map<string, ScoreMapEntry>()
       const staleKeyword = new Map<string, number>()
@@ -456,6 +467,7 @@ async function buildScoreMapForEmbedding<T extends { id: string; content: string
     }
   }
 
+  if (revision !== memoryRevision) return new Map()
   // Fallback: vector-only via main process or local computation
   if (window.desktopPet?.memoryVectorSearch) {
     try {
@@ -466,6 +478,7 @@ async function buildScoreMapForEmbedding<T extends { id: string; content: string
         model: embeddingModel,
       })
 
+      if (revision !== memoryRevision) return new Map()
       const itemIds = new Set(items.map((item) => item.id))
       const scoreMap = new Map<string, ScoreMapEntry>()
       for (const result of results) {
@@ -488,6 +501,7 @@ async function buildScoreMapForEmbedding<T extends { id: string; content: string
     }
   }
 
+  if (revision !== memoryRevision) return new Map()
   const pairs = await scoreLocally(items, queryEmbedding, embeddingModel)
 
   return new Map(pairs.map(([id, score]) => [id, { vectorScore: score, bm25Score: 0 }]))
@@ -623,34 +637,31 @@ export async function buildMemoryRecallContext({
   rerankEnabled = false,
   rerankModel = MEMORY_RERANK_MODEL_ID,
 }: BuildMemoryRecallContextParams): Promise<MemoryRecallContext> {
-  const activeLongTermMemories = longTermMemories.filter((memory) => (
-    memory.enabled !== false
-    && memory.status !== 'superseded'
-    && memory.status !== 'archived'
-  ))
-  const keywordLongTerm = rankMemories(activeLongTermMemories, query)
+  const revision = memoryRevision
+  const invalidated = (): MemoryRecallContext => ({
+    longTerm: [], daily: [], semantic: [], recalledLongTermIds: [],
+    searchModeUsed: 'keyword', vectorSearchAvailable: false,
+  })
+  const tokens = recallTokenSet(query)
   const recentDaily = getRecentDailyEntries(dailyMemories, retentionDays).slice(0, 24)
-  const keywordDaily = rankDailyEntries(recentDaily, query)
+  const keywordDaily = searchMode === 'hybrid' ? rankDailyEntries(recentDaily, tokens) : null
 
-  const emotionContext = buildEmotionContext(currentEmotion, query)
-
-  const keywordDailyResult = uniqueById([
-    ...keywordDaily.slice(0, dailyLimit),
-    ...recentDaily.slice(0, 2),
-  ]).slice(0, dailyLimit)
-
-  if (searchMode === 'keyword') {
-    const selectedLongTerm = keywordLongTerm.slice(0, longTermLimit)
-    updatePrimingFromSelection(selectedLongTerm)
+  function keywordResult(): MemoryRecallContext {
+    const longTerm = rankMemories(longTermMemories, tokens, longTermLimit)
+    const daily = keywordDaily ?? rankDailyEntries(recentDaily, tokens)
+    updatePrimingFromSelection(longTerm)
     return {
-      longTerm: selectedLongTerm,
-      daily: keywordDailyResult,
+      longTerm,
+      daily: uniqueById([...daily.slice(0, dailyLimit), ...recentDaily.slice(0, 2)]).slice(0, dailyLimit),
       semantic: [],
       searchModeUsed: 'keyword',
       vectorSearchAvailable: false,
-      recalledLongTermIds: selectedLongTerm.map((m) => m.id),
+      recalledLongTermIds: longTerm.map((m) => m.id),
     }
   }
+
+  if (searchMode === 'keyword') return keywordResult()
+  const emotionContext = buildEmotionContext(currentEmotion, query)
 
   // Hybrid used to pre-filter long-term candidates to the keyword top 12,
   // so a paraphrased query with little word overlap (the normal case in
@@ -658,8 +669,8 @@ export async function buildMemoryRecallContext({
   // capped (MAX_LONG_TERM_MEMORIES), vectors are cached / indexed in the
   // main process, and keyword overlap still carries 30% of the hybrid
   // score, so every active memory is scored.
-  const longTermCandidates = activeLongTermMemories
-  const dailyCandidates = searchMode === 'vector'
+  const longTermCandidates = longTermMemories.filter(isRecallableMemory)
+  const dailyCandidates = !keywordDaily
     ? recentDaily
     : uniqueById([
         ...keywordDaily.slice(0, Math.max(dailyLimit * 3, 12)),
@@ -673,8 +684,9 @@ export async function buildMemoryRecallContext({
       resolveActiveMemoryEmbeddingModel(embeddingModel),
     )
 
-    const scoredLongTerm = sortScoredItems(longTermCandidates, query, searchMode, scoreMap, emotionContext)
-    const scoredDaily = sortScoredItems(dailyCandidates, query, searchMode, scoreMap, emotionContext)
+    if (revision !== memoryRevision) return invalidated()
+    const scoredLongTerm = sortScoredItems(longTermCandidates, tokens, searchMode, scoreMap, emotionContext)
+    const scoredDaily = sortScoredItems(dailyCandidates, tokens, searchMode, scoreMap, emotionContext)
 
     void indexMemoriesToVectorStore(longTermCandidates, usedEmbeddingModel, 'long_term')
     void indexMemoriesToVectorStore(dailyCandidates, usedEmbeddingModel, 'daily')
@@ -707,6 +719,7 @@ export async function buildMemoryRecallContext({
     const rankedLongTerm = rerankEnabled && recallConfidence !== 'none'
       ? await rerankLongTermSemantics(scoredLongTerm, query, rerankModel)
       : scoredLongTerm
+    if (revision !== memoryRevision) return invalidated()
     const selectedLongTerm = recallConfidence === 'none'
       ? []
       : rankedLongTerm.slice(0, longTermLimit).map(({ item }) => item)
@@ -729,16 +742,8 @@ export async function buildMemoryRecallContext({
       recalledLongTermIds: selectedLongTerm.map((m) => m.id),
     }
   } catch (error) {
+    if (revision !== memoryRevision) return invalidated()
     console.warn('[Memory] Score map build failed, falling back to keyword-only:', getRedactedLogErrorMessage(error))
-    const fallbackLongTerm = keywordLongTerm.slice(0, longTermLimit)
-    updatePrimingFromSelection(fallbackLongTerm)
-    return {
-      longTerm: fallbackLongTerm,
-      daily: keywordDailyResult,
-      semantic: [],
-      searchModeUsed: 'keyword',
-      vectorSearchAvailable: false,
-      recalledLongTermIds: fallbackLongTerm.map((m) => m.id),
-    }
+    return keywordResult()
   }
 }

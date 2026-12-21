@@ -134,6 +134,7 @@ export const zhCNSettingsMemory = {
   'settings.memory.context.transparency_model_blocked_paused': '陪伴连续性已暂停；已有摘要留在本地，不会进入模型。',
   'settings.memory.context.transparency_model_blocked_no_observation': '暂无近期摘要，因此没有内容会进入模型。',
   'settings.memory.context.transparency_storage': '在产生相应信息时，本地存储可能短期包含粗粒度陪伴摘要、最近一次保持安静或轻量问候的本地决定，以及最少的会话/过期标记；不保存原始窗口标题、截图、剪贴板正文或原始信号。',
+  'settings.memory.context.clear_recent_failed': '部分数据可能仍保存在本机。请再次点击清理。',
   'settings.memory.context.clear_recent_summary': '清理近期陪伴数据',
   'settings.memory.context.recent_summary_row': '最近陪伴摘要',
   'settings.memory.context.recent_summary_status_present': '已记录',

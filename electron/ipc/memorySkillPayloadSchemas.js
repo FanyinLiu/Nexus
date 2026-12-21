@@ -140,6 +140,12 @@ const memoryClearUserDataSchema = {
   optional: true,
   default: {},
   fields: {
+    ids: {
+      type: 'array',
+      optional: true,
+      maxItems: 10_000,
+      items: { type: 'string', maxLength: SHORT_TEXT_MAX },
+    },
     needles: {
       type: 'array',
       optional: true,
@@ -153,6 +159,13 @@ const longTermMemorySaveSchema = {
   type: 'object',
   unknown: 'reject',
   fields: {
+    expectedRevision: { type: 'number', optional: true, integer: true, min: 0 },
+    restoreIds: {
+      type: 'array',
+      optional: true,
+      maxItems: 5_000,
+      items: { type: 'string', maxLength: SHORT_TEXT_MAX },
+    },
     memories: {
       type: 'array',
       maxItems: 5_000,
@@ -335,14 +348,14 @@ export function validateMemoryRemovePayload(payload) {
   return /** @type {{ id?: string, ids?: string[] }} */ (validateIpcPayload('memory:vector-remove', payload, memoryRemoveSchema))
 }
 
-/** @param {unknown} payload @returns {{ needles?: string[] }} */
+/** @param {unknown} payload @returns {{ needles?: string[], ids?: string[] }} */
 export function validateMemoryClearUserDataPayload(payload) {
-  return /** @type {{ needles?: string[] }} */ (validateIpcPayload('memory:clear-user-data', payload, memoryClearUserDataSchema))
+  return /** @type {{ needles?: string[], ids?: string[] }} */ (validateIpcPayload('memory:clear-user-data', payload, memoryClearUserDataSchema))
 }
 
-/** @param {unknown} payload @returns {{ memories: Array<Record<string, unknown>> }} */
+/** @param {unknown} payload @returns {{ memories: Array<Record<string, unknown>>, restoreIds?: string[], expectedRevision?: number }} */
 export function validateMemoryLongTermSavePayload(payload) {
-  return /** @type {{ memories: Array<Record<string, unknown>> }} */ (validateIpcPayload('memory:long-term-save', payload, longTermMemorySaveSchema))
+  return /** @type {{ memories: Array<Record<string, unknown>>, restoreIds?: string[], expectedRevision?: number }} */ (validateIpcPayload('memory:long-term-save', payload, longTermMemorySaveSchema))
 }
 
 /** @param {unknown} payload @returns {SkillSavePayload} */

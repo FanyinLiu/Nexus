@@ -77,19 +77,6 @@ const ACTIVITY_CLASSES: ActivityClass[] = [
   'unknown',
 ]
 
-type PersistedSummaryCache = {
-  summary: RecentCompanionSummary
-  loadedAtMs: number
-}
-
-type PersistedCheckInDecisionCache = {
-  decision: RecentCompanionCheckInDecision
-  loadedAtMs: number
-}
-
-let cachedRecentSummary: PersistedSummaryCache | null = null
-let cachedRecentCheckInDecision: PersistedCheckInDecisionCache | null = null
-
 function getStorage(): Storage | null {
   try {
     if (typeof window !== 'undefined' && window.localStorage) return window.localStorage
@@ -110,14 +97,6 @@ function getSessionStorage(): Storage | null {
   return null
 }
 
-function clearRecentCompanionSummaryCache(): void {
-  cachedRecentSummary = null
-}
-
-function clearRecentCompanionCheckInDecisionCache(): void {
-  cachedRecentCheckInDecision = null
-}
-
 function summariesMatch(a: RecentCompanionSummary, b: RecentCompanionSummary) {
   return a.sessionId === b.sessionId
     && a.lifecycleId === b.lifecycleId
@@ -135,38 +114,6 @@ function checkInDecisionsMatch(a: RecentCompanionCheckInDecision, b: RecentCompa
     && a.surface === b.surface
     && a.priority === b.priority
     && a.signalKeyPresent === b.signalKeyPresent
-}
-
-function isRecentSummaryCacheValid(
-  nowMs: number,
-  summary: RecentCompanionSummary,
-  session: { id: string } | null,
-) {
-  if (!session) return false
-  if (summary.sessionId !== session.id) return false
-  if (summary.lifecycleId !== COMPANION_SUMMARY_LIFECYCLE_ID) return false
-
-  const savedAtMs = toFiniteTimeMs(summary.savedAt)
-  if (savedAtMs == null) return false
-  const tooOld = nowMs - savedAtMs > COMPANION_SUMMARY_MAX_AGE_MS
-  const fromFuture = savedAtMs > nowMs + CLOCK_SKEW_TOLERANCE_MS
-  return !tooOld && !fromFuture
-}
-
-function isRecentCheckInDecisionCacheValid(
-  nowMs: number,
-  decision: RecentCompanionCheckInDecision,
-  session: { id: string } | null,
-) {
-  if (!session) return false
-  if (decision.sessionId !== session.id) return false
-  if (decision.lifecycleId !== COMPANION_SUMMARY_LIFECYCLE_ID) return false
-
-  const savedAtMs = toFiniteTimeMs(decision.savedAt)
-  if (savedAtMs == null) return false
-  const tooOld = nowMs - savedAtMs > COMPANION_SUMMARY_MAX_AGE_MS
-  const fromFuture = savedAtMs > nowMs + CLOCK_SKEW_TOLERANCE_MS
-  return !tooOld && !fromFuture
 }
 
 function createSessionId(): string {
@@ -196,14 +143,8 @@ function getCurrentCompanionSummarySession(nowMs: number): { id: string, started
     storage.setItem(COMPANION_SUMMARY_SESSION_STARTED_AT_KEY, startedAt)
     return { id: next, startedAtMs: nowMs }
   } catch {
-    try {
-      getStorage()?.removeItem(COMPANION_SUMMARY_STORAGE_KEY)
-      getStorage()?.removeItem(COMPANION_CHECK_IN_DECISION_STORAGE_KEY)
-      clearRecentCompanionSummaryCache()
-      clearRecentCompanionCheckInDecisionCache()
-    } catch {
-      // Best-effort local cleanup only.
-    }
+    clearRecentCompanionSummary()
+    clearRecentCompanionCheckInDecision()
     return null
   }
 }
@@ -271,228 +212,159 @@ function normalizeRecentCompanionCheckInDecision(value: unknown): RecentCompanio
   }
 }
 
-export function saveRecentCompanionSummary(summary: QuietObservationSummary, now = new Date()): RecentCompanionSummary | null {
-  const nowMs = toFiniteTimeMs(now)
-  if (nowMs == null) return null
-  const savedAt = new Date(nowMs).toISOString()
-  const session = getCurrentCompanionSummarySession(nowMs)
-  if (!session) return null
-  const recent = normalizeRecentCompanionSummary({
-    sessionId: session.id,
-    lifecycleId: COMPANION_SUMMARY_LIFECYCLE_ID,
-    savedAt,
+type RecentRecord = RecentCompanionSummary | RecentCompanionCheckInDecision
+
+function createRecentStore<T extends RecentRecord>(
+  key: string,
+  normalize: (value: unknown) => T | null,
+  matches: (a: T, b: T) => boolean,
+) {
+  let cached: T | null = null
+  let loadedAt = 0
+  let cleared = false
+
+  function clear() {
+    cached = null
+    // A failed delete must not resurrect a cleared record in this renderer.
+    cleared = true
+    try {
+      const storage = getStorage()
+      if (!storage) return
+      storage.removeItem(key)
+      cleared = false
+    } catch {
+      // Keep reads disabled until the next successful save or clear.
+    }
+  }
+
+  function valid(record: T, now: number, session: { id: string; startedAtMs: number }) {
+    const saved = toFiniteTimeMs(record.savedAt)
+    return record.sessionId === session.id
+      && record.lifecycleId === COMPANION_SUMMARY_LIFECYCLE_ID
+      && saved != null
+      && saved >= session.startedAtMs - CLOCK_SKEW_TOLERANCE_MS
+      && saved <= now + CLOCK_SKEW_TOLERANCE_MS
+      && now - saved <= COMPANION_SUMMARY_MAX_AGE_MS
+  }
+
+  function fresh(now: number) {
+    return now >= loadedAt && now - loadedAt < PERSIST_CACHE_TTL_MS
+  }
+
+  function save(fields: Omit<T, 'sessionId' | 'lifecycleId' | 'savedAt'>, now: Date) {
+    const ms = toFiniteTimeMs(now)
+    if (ms == null) return null
+    const session = getCurrentCompanionSummarySession(ms)
+    if (!session) return null
+    const record = normalize({
+      ...fields,
+      sessionId: session.id,
+      lifecycleId: COMPANION_SUMMARY_LIFECYCLE_ID,
+      savedAt: now.toISOString(),
+    })
+    if (!record) return null
+    if (cached && fresh(ms) && matches(cached, record)) return cached
+    try {
+      const storage = getStorage()
+      if (!storage) return null
+      storage.setItem(key, JSON.stringify(record))
+      cleared = false
+      loadedAt = ms
+      cached = record
+      return record
+    } catch {
+      return null
+    }
+  }
+
+  function load(now = new Date()): T | null {
+    const ms = toFiniteTimeMs(now)
+    if (ms == null || cleared) return null
+    const session = getCurrentCompanionSummarySession(ms)
+    if (session && cached && fresh(ms) && valid(cached, ms, session)) return cached
+    cached = null
+    try {
+      const raw = getStorage()?.getItem(key)
+      if (!raw) return null
+      const record = normalize(JSON.parse(raw))
+      if (record && session && valid(record, ms, session)) {
+        loadedAt = ms
+        cached = record
+        return record
+      }
+    } catch {
+      // Invalid or inaccessible records follow the same cleanup path.
+    }
+    clear()
+    return null
+  }
+
+  return {
+    save, load, clear,
+    pendingClear: () => cleared,
+    invalidate() { cached = null },
+  }
+}
+
+const summaries = createRecentStore(COMPANION_SUMMARY_STORAGE_KEY, normalizeRecentCompanionSummary, summariesMatch)
+const decisions = createRecentStore(COMPANION_CHECK_IN_DECISION_STORAGE_KEY, normalizeRecentCompanionCheckInDecision, checkInDecisionsMatch)
+
+export const loadRecentCompanionSummary = summaries.load
+export const loadRecentCompanionCheckInDecision = decisions.load
+export const clearRecentCompanionSummary = summaries.clear
+export const clearRecentCompanionCheckInDecision = decisions.clear
+
+const clearListeners = new Set<() => void>()
+let clearRevision = 0
+
+function notifyClear() {
+  clearRevision++
+  for (const listener of clearListeners) listener()
+}
+
+function onStorageClear(event: StorageEvent) {
+  if (event.storageArea !== getStorage() || event.newValue !== null) return
+  const all = event.key === null
+  if (all || event.key === COMPANION_SUMMARY_STORAGE_KEY) summaries.invalidate()
+  if (all || event.key === COMPANION_CHECK_IN_DECISION_STORAGE_KEY) decisions.invalidate()
+  if (all || event.key === COMPANION_SUMMARY_STORAGE_KEY || event.key === COMPANION_CHECK_IN_DECISION_STORAGE_KEY) notifyClear()
+}
+
+export function subscribeRecentCompanionClear(listener: () => void) {
+  if (!clearListeners.size) window.addEventListener('storage', onStorageClear)
+  clearListeners.add(listener)
+  return () => {
+    clearListeners.delete(listener)
+    if (!clearListeners.size) window.removeEventListener('storage', onStorageClear)
+  }
+}
+
+export const recentCompanionClearRevision = () => clearRevision
+export const recentCompanionClearPending = () => summaries.pendingClear() || decisions.pendingClear()
+
+export function clearRecentCompanionData() {
+  decisions.clear()
+  summaries.clear()
+  notifyClear()
+}
+
+export function saveRecentCompanionSummary(summary: QuietObservationSummary, now = new Date()) {
+  return summaries.save({
     elapsedBucket: summary.elapsedBucket,
     elapsedLabel: summary.elapsedLabel,
     activityClass: summary.activityClass,
     userDeepFocused: summary.userDeepFocused,
-  })
-  if (!recent) return null
-
-  const withSavedAt: RecentCompanionSummary = {
-    ...recent,
-    savedAt,
-  }
-
-  const cache = cachedRecentSummary
-  if (cache && summariesMatch(cache.summary, withSavedAt)) {
-    const cacheAgeMs = nowMs - cache.loadedAtMs
-    if (cacheAgeMs >= 0 && cacheAgeMs < PERSIST_CACHE_TTL_MS) {
-      return cache.summary
-    }
-  }
-
-  try {
-    getStorage()?.setItem(COMPANION_SUMMARY_STORAGE_KEY, JSON.stringify(withSavedAt))
-    cachedRecentSummary = {
-      summary: withSavedAt,
-      loadedAtMs: nowMs,
-    }
-    return withSavedAt
-  } catch {
-    return null
-  }
+  }, now)
 }
 
-export function saveRecentCompanionCheckInDecision(
-  decision: CompanionCheckInDecision,
-  now = new Date(),
-): RecentCompanionCheckInDecision | null {
-  const nowMs = toFiniteTimeMs(now)
-  if (nowMs == null) return null
-  const savedAt = new Date(nowMs).toISOString()
-  const session = getCurrentCompanionSummarySession(nowMs)
-  if (!session) return null
-  const recent = normalizeRecentCompanionCheckInDecision({
-    sessionId: session.id,
-    lifecycleId: COMPANION_SUMMARY_LIFECYCLE_ID,
-    savedAt,
+export function saveRecentCompanionCheckInDecision(decision: CompanionCheckInDecision, now = new Date()) {
+  return decisions.save({
     shouldCheckIn: decision.shouldCheckIn,
     reason: decision.reason,
     surface: decision.surface,
     priority: decision.priority,
     signalKeyPresent: Boolean(decision.signalKeyPresent || decision.signalKey),
-  })
-  if (!recent) return null
-
-  const withSavedAt: RecentCompanionCheckInDecision = {
-    ...recent,
-    savedAt,
-  }
-
-  const cache = cachedRecentCheckInDecision
-  if (cache && checkInDecisionsMatch(cache.decision, withSavedAt)) {
-    const cacheAgeMs = nowMs - cache.loadedAtMs
-    if (cacheAgeMs >= 0 && cacheAgeMs < PERSIST_CACHE_TTL_MS) {
-      return cache.decision
-    }
-  }
-
-  try {
-    getStorage()?.setItem(COMPANION_CHECK_IN_DECISION_STORAGE_KEY, JSON.stringify(withSavedAt))
-    cachedRecentCheckInDecision = {
-      decision: withSavedAt,
-      loadedAtMs: nowMs,
-    }
-    return withSavedAt
-  } catch {
-    return null
-  }
-}
-
-export function loadRecentCompanionSummary(now = new Date()): RecentCompanionSummary | null {
-  try {
-    const nowMs = toFiniteTimeMs(now)
-    if (nowMs == null) return null
-    const session = getCurrentCompanionSummarySession(nowMs)
-
-    if (cachedRecentSummary) {
-      const cache = cachedRecentSummary.summary
-      const cacheAgeMs = nowMs - cachedRecentSummary.loadedAtMs
-      const cacheIsFresh = cacheAgeMs >= 0 && cacheAgeMs < PERSIST_CACHE_TTL_MS
-      if (session && cacheIsFresh && isRecentSummaryCacheValid(nowMs, cache, session)) {
-        return cache
-      }
-
-      clearRecentCompanionSummaryCache()
-    }
-
-    const raw = getStorage()?.getItem(COMPANION_SUMMARY_STORAGE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as unknown
-    const normalized = normalizeRecentCompanionSummary(parsed)
-
-    const savedAtMs = toFiniteTimeMs(normalized?.savedAt)
-    const tooOld = savedAtMs == null || nowMs - savedAtMs > COMPANION_SUMMARY_MAX_AGE_MS
-    const beforeSession = !session
-      || savedAtMs == null
-      || savedAtMs < session.startedAtMs - CLOCK_SKEW_TOLERANCE_MS
-    const fromFuture = savedAtMs == null
-      || savedAtMs > nowMs + CLOCK_SKEW_TOLERANCE_MS
-    if (
-      !normalized
-      || !session
-      || normalized.sessionId !== session.id
-      || normalized.lifecycleId !== COMPANION_SUMMARY_LIFECYCLE_ID
-      || tooOld
-      || beforeSession
-      || fromFuture
-    ) {
-      getStorage()?.removeItem(COMPANION_SUMMARY_STORAGE_KEY)
-      clearRecentCompanionSummaryCache()
-      return null
-    }
-
-    cachedRecentSummary = {
-      summary: normalized,
-      loadedAtMs: nowMs,
-    }
-    return normalized
-  } catch {
-    try {
-      getStorage()?.removeItem(COMPANION_SUMMARY_STORAGE_KEY)
-      clearRecentCompanionSummaryCache()
-    } catch {
-      // Best-effort local cleanup only.
-    }
-    return null
-  }
-}
-
-export function loadRecentCompanionCheckInDecision(now = new Date()): RecentCompanionCheckInDecision | null {
-  try {
-    const nowMs = toFiniteTimeMs(now)
-    if (nowMs == null) return null
-    const session = getCurrentCompanionSummarySession(nowMs)
-
-    if (cachedRecentCheckInDecision) {
-      const cache = cachedRecentCheckInDecision.decision
-      const cacheAgeMs = nowMs - cachedRecentCheckInDecision.loadedAtMs
-      const cacheIsFresh = cacheAgeMs >= 0 && cacheAgeMs < PERSIST_CACHE_TTL_MS
-      if (session && cacheIsFresh && isRecentCheckInDecisionCacheValid(nowMs, cache, session)) {
-        return cache
-      }
-
-      clearRecentCompanionCheckInDecisionCache()
-    }
-
-    const raw = getStorage()?.getItem(COMPANION_CHECK_IN_DECISION_STORAGE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as unknown
-    const normalized = normalizeRecentCompanionCheckInDecision(parsed)
-
-    const savedAtMs = toFiniteTimeMs(normalized?.savedAt)
-    const tooOld = savedAtMs == null || nowMs - savedAtMs > COMPANION_SUMMARY_MAX_AGE_MS
-    const beforeSession = !session
-      || savedAtMs == null
-      || savedAtMs < session.startedAtMs - CLOCK_SKEW_TOLERANCE_MS
-    const fromFuture = savedAtMs == null
-      || savedAtMs > nowMs + CLOCK_SKEW_TOLERANCE_MS
-    if (
-      !normalized
-      || !session
-      || normalized.sessionId !== session.id
-      || normalized.lifecycleId !== COMPANION_SUMMARY_LIFECYCLE_ID
-      || tooOld
-      || beforeSession
-      || fromFuture
-    ) {
-      getStorage()?.removeItem(COMPANION_CHECK_IN_DECISION_STORAGE_KEY)
-      clearRecentCompanionCheckInDecisionCache()
-      return null
-    }
-
-    cachedRecentCheckInDecision = {
-      decision: normalized,
-      loadedAtMs: nowMs,
-    }
-    return normalized
-  } catch {
-    try {
-      getStorage()?.removeItem(COMPANION_CHECK_IN_DECISION_STORAGE_KEY)
-      clearRecentCompanionCheckInDecisionCache()
-    } catch {
-      // Best-effort local cleanup only.
-    }
-    return null
-  }
-}
-
-export function clearRecentCompanionSummary(): void {
-  try {
-    getStorage()?.removeItem(COMPANION_SUMMARY_STORAGE_KEY)
-    clearRecentCompanionSummaryCache()
-  } catch {
-    // Best-effort local cleanup only.
-  }
-}
-
-export function clearRecentCompanionCheckInDecision(): void {
-  try {
-    getStorage()?.removeItem(COMPANION_CHECK_IN_DECISION_STORAGE_KEY)
-    clearRecentCompanionCheckInDecisionCache()
-  } catch {
-    // Best-effort local cleanup only.
-  }
+  }, now)
 }
 
 export function recentCompanionSummaryToQuietObservation(

@@ -1,3 +1,5 @@
+import { mergeMemoryEdits } from './mergeMemoryEdits.ts'
+import { resolveBridgeBackend, type LongTermMemoryBackend, type LongTermMemoryFileBridge } from './memoryFileBackend.ts'
 import type {
   DailyMemoryEntry,
   DailyMemoryStore,
@@ -17,6 +19,7 @@ import {
   MEMORY_STORAGE_KEY,
   MEMORY_V1_BACKUP_STORAGE_KEY,
   broadcastWrite,
+  notifySubscribers,
   readJson,
   registerLongTermMemorySnapshotProvider,
   writeJson,
@@ -263,34 +266,7 @@ function readStorageText(key: string): string | null {
   }
 }
 
-/**
- * Durable long-term memory backend. Tests inject one backed by the real
- * main-process file store; production resolves it from window.desktopPet.
- */
-export interface LongTermMemoryBackend {
-  load: () => Promise<{
-    exists: boolean
-    memories: unknown[]
-    corrupt?: boolean
-    backupPath?: string | null
-  }>
-  save: (memories: MemoryItem[]) => Promise<unknown>
-  clear: () => Promise<unknown>
-}
-
-/** Slice of window.desktopPet the memory file store needs. */
-export interface LongTermMemoryFileBridge extends LocalStorageResetBridge {
-  memoryLongTermLoad?: () => Promise<{
-    exists?: boolean
-    memories?: unknown[]
-    corrupt?: boolean
-    backupPath?: string | null
-  } | null | undefined>
-  memoryLongTermSave?: (payload: { memories: unknown[] }) => Promise<unknown>
-  memoryLongTermClear?: () => Promise<unknown>
-  onMemoryFlushRequest?: (listener: () => void | Promise<void>) => () => void
-  memoryFlushComplete?: () => Promise<unknown>
-}
+export type { LongTermMemoryBackend, LongTermMemoryFileBridge } from './memoryFileBackend.ts'
 
 export interface HydrateLongTermMemoryOptions {
   /** Explicit backend for tests; omit to resolve the desktop bridge. */
@@ -307,40 +283,31 @@ interface LocalMemorySnapshot {
 
 // The synchronous API stays cache-backed: hydration fills it before first
 // render, saves update it immediately, and cross-window broadcasts replace it.
+let fileRevision: number | undefined
+
+function acceptRevision(result: unknown) {
+  if (!isObject(result) || typeof result.revision !== 'number') return true
+  if (fileRevision !== undefined && result.revision < fileRevision) return false
+  fileRevision = result.revision
+  return true
+}
+
+function publishSnapshot(memories: MemoryItem[]) {
+  broadcastWrite(MEMORY_STORAGE_KEY, fileRevision === undefined ? memories : { memories, revision: fileRevision })
+}
+
 let memoryCache: MemoryItem[] | null = null
 let memoryStoreExists = false
 let hydratePromise: Promise<void> | null = null
 
 let activeBackend: LongTermMemoryBackend | null = null
+let editBase: MemoryItem[] | null = null
 let pendingPersist: MemoryItem[] | null = null
 let persistTimer: number | null = null
 let persistDrain: Promise<void> | null = null
 const PERSIST_DEBOUNCE_MS = 250
 
-function resolveBridgeBackend(): LongTermMemoryBackend | null {
-  const bridge: LongTermMemoryFileBridge | null = typeof window === 'undefined'
-    ? null
-    : window.desktopPet ?? null
-  if (!bridge
-    || typeof bridge.memoryLongTermLoad !== 'function'
-    || typeof bridge.memoryLongTermSave !== 'function'
-    || typeof bridge.memoryLongTermClear !== 'function') {
-    return null
-  }
-  return {
-    load: async () => {
-      const result = await bridge.memoryLongTermLoad!()
-      return {
-        exists: result?.exists === true,
-        memories: Array.isArray(result?.memories) ? result.memories : [],
-        corrupt: result?.corrupt === true,
-        backupPath: typeof result?.backupPath === 'string' ? result.backupPath : null,
-      }
-    },
-    save: (memories) => bridge.memoryLongTermSave!({ memories }),
-    clear: () => bridge.memoryLongTermClear!(),
-  }
-}
+
 
 function parseStorageJson(rawText: string, label: string): unknown {
   if (!rawText) return []
@@ -401,7 +368,9 @@ async function migrateLocalMemoriesToFile(
   resetBridge: LocalStorageResetBridge | null | undefined,
 ): Promise<void> {
   try {
-    await backend.save(local.memories)
+    const result = await backend.save(local.memories, fileRevision)
+    if (isObject(result) && result.ok === false) throw new Error('Memory migration conflict')
+    acceptRevision(result)
     memoryStoreExists = true
   } catch (error) {
     // Keep localStorage untouched: a failed migration must not delete the only
@@ -431,6 +400,7 @@ async function hydrateInternal(options: HydrateLongTermMemoryOptions): Promise<v
   }
   try {
     loaded = await backend.load()
+    acceptRevision(loaded)
   } catch (error) {
     // An unreadable file must not be overwritten by a later save; stay on the
     // local snapshot until the next launch retries the load.
@@ -487,11 +457,29 @@ export function hydrateLongTermMemoryStore(options: HydrateLongTermMemoryOptions
 }
 
 async function drainPersistQueue(backend: LongTermMemoryBackend): Promise<void> {
+  let retried = false
   while (pendingPersist) {
     const value = pendingPersist
     pendingPersist = null
     try {
-      await backend.save(value)
+      const result = await backend.save(value, fileRevision)
+      if (!acceptRevision(result)) continue
+      const rejected = isObject(result) && result.ok === false
+      if (value !== memoryCache) {
+        if (!rejected && pendingPersist) editBase = value
+        continue
+      }
+      if (rejected) {
+        // A different window deleted rows during the debounce interval.
+        const latest = await backend.load()
+        if (value !== memoryCache) continue
+        if (retried) editBase = null
+        retried = true
+        notifySubscribers(MEMORY_STORAGE_KEY, latest.revision === undefined ? latest.memories : latest)
+      } else {
+        editBase = null
+        publishSnapshot(value)
+      }
     } catch (error) {
       console.warn('[memory] file store save failed:', getRedactedLogErrorMessage(error))
     }
@@ -597,16 +585,22 @@ export function readLongTermMemoryMigrationSource(): {
   }
 }
 
-/**
- * Replace the cache from another window's broadcast. Never writes localStorage:
- * the sender already persisted to the canonical file store.
- */
+// Preserve independent edits when replacing the cache from a broadcast.
 export function applyLongTermMemoryBroadcast(value: unknown): MemoryItem[] {
-  const next = normalizeMemoryItemsForStorage(value)
-  memoryCache = next
+  const previousRevision = fileRevision
+  if (!acceptRevision(value)) return memoryCache ?? []
+  const next = normalizeMemoryItemsForStorage(isObject(value) && 'memories' in value ? value.memories : value)
   memoryStoreExists = true
-  // A queued local write is older than the broadcast; letting the drain run
-  // would overwrite the other window's newer state.
+  const adjacent = previousRevision !== undefined && fileRevision === previousRevision + 1
+  const merged = mergeMemoryEdits(editBase, memoryCache, next, adjacent)
+  if (merged) {
+    editBase = next
+    memoryCache = merged
+    schedulePersist(merged)
+    return merged
+  }
+  editBase = null
+  memoryCache = next
   pendingPersist = null
   if (persistTimer !== null && typeof window !== 'undefined') {
     window.clearTimeout(persistTimer)
@@ -620,6 +614,7 @@ export function applyLongTermMemoryBroadcast(value: unknown): MemoryItem[] {
  * window to drop its copy without touching its localStorage.
  */
 export async function clearLongTermMemoryStore(): Promise<void> {
+  editBase = null
   memoryCache = []
   memoryStoreExists = false
   pendingPersist = null
@@ -637,17 +632,20 @@ export async function clearLongTermMemoryStore(): Promise<void> {
   const backend = activeBackend
   if (backend) {
     try {
-      await backend.clear()
+      if (!acceptRevision(await backend.clear())) return
     } catch (error) {
       console.warn('[memory] file store clear failed:', getRedactedLogErrorMessage(error))
+      return
     }
   }
-  broadcastWrite(MEMORY_STORAGE_KEY, [])
+  publishSnapshot([])
 }
 
 /** Test hook: forget hydration/backend state between cases. */
 export function __resetLongTermMemoryStoreForTests(): void {
   activeBackend = null
+  fileRevision = undefined
+  editBase = null
   memoryCache = null
   memoryStoreExists = false
   hydratePromise = null
@@ -752,11 +750,11 @@ export function saveMemories(memories: MemoryItem[]) {
     }
   }
 
+  if (activeBackend) editBase ??= memoryCache
   memoryCache = normalized
   if (activeBackend) {
     if (normalized.length) memoryStoreExists = true
     schedulePersist(normalized)
-    broadcastWrite(MEMORY_STORAGE_KEY, normalized)
     return
   }
   writeJsonDebounced(MEMORY_STORAGE_KEY, normalized)

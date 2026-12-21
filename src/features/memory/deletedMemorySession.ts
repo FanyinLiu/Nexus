@@ -8,9 +8,22 @@
 import type { MemoryItem } from '../../types/memory.ts'
 
 const held = new Map<string, MemoryItem>()
+const restoring = new Set<string>()
+
+export function markMemoryRestore(id: string) {
+  restoring.add(id)
+}
+
+export function takeMemoryRestoreIds(rows: MemoryItem[]) {
+  if (!restoring.size) return undefined
+  const ids = rows.filter(row => restoring.has(row.id)).map(row => row.id)
+  restoring.clear()
+  return ids
+}
 
 /** Remember one deleted row until the page closes or the user undoes it. */
 export function holdDeletedMemory(memory: MemoryItem): void {
+  restoring.delete(memory.id)
   held.set(memory.id, { ...memory })
 }
 
@@ -23,11 +36,15 @@ export function peekDeletedMemory(id: string): MemoryItem | null {
 /** Take the deleted row out of the session buffer. */
 export function takeDeletedMemory(id: string): MemoryItem | null {
   const memory = peekDeletedMemory(id)
-  if (memory) held.delete(id)
+  if (memory) {
+    held.delete(id)
+    markMemoryRestore(id)
+  }
   return memory
 }
 
 /** Drop every session copy. Clear-all does not offer undo. */
 export function clearDeletedMemorySession(): void {
   held.clear()
+  restoring.clear()
 }

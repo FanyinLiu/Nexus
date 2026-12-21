@@ -16,7 +16,7 @@ import { MEMORY_RECORD_SCHEMA_VERSION } from '../../types/memory.ts'
 import { commitLongTermMemoryCap } from './memoryCapCommit.ts'
 import { localDayKey } from '../../lib/localDate.ts'
 import { attachOpenLoops } from './openLoops.ts'
-import { scoreRecallKeywordOverlap } from './recallTokens.ts'
+import { recallTokenSet, scoreRecallKeywordOverlap } from './recallTokens.ts'
 
 const longTermDuplicateThreshold = 0.72
 const dailyDuplicateThreshold = 0.88
@@ -261,30 +261,37 @@ export function mergeMemories(existing: MemoryItem[], incoming: MemoryItem[]) {
   return commitLongTermMemoryCap(sorted, new Date(nowMs).toISOString()).kept
 }
 
-export function rankMemories(memories: MemoryItem[], query: string) {
+export function isRecallableMemory(memory: MemoryItem) {
+  return memory.enabled !== false && memory.status !== 'superseded' && memory.status !== 'archived'
+}
+
+export function rankMemories(memories: readonly MemoryItem[], query: string | ReadonlySet<string>, limit = Infinity) {
+  const tokens = typeof query === 'string' ? recallTokenSet(query) : query
   const nowMs = Date.now()
-  return [...memories]
-    .filter((memory) => (
-      memory.enabled !== false
-      && memory.status !== 'superseded'
-      && memory.status !== 'archived'
-    ))
-    .map((memory) => {
-      // CJK-aware tokens: the plain word split sees a whole Chinese clause
-      // as one token, so Chinese queries never matched anything here.
-      const relevance = scoreRecallKeywordOverlap(memory.content, query)
-      const retention = computeMemoryRetentionScore(memory, nowMs)
-      // Superseded memories (contradiction resolution) surface less
-      // often so the newer stance wins in conversation. Both tiers are
-      // automatic: confirmed ×0.3, low-confidence ×0.6.
-      const supersededPenalty = getSupersededRecallPenalty(memory)
-      return {
-        memory,
-        score: relevance * (0.7 + 0.3 * retention) * supersededPenalty,
-      }
-    })
-    .sort((left, right) => right.score - left.score)
-    .map(({ memory }) => memory)
+  const ranked: Array<{ memory: MemoryItem; score: number }> = []
+  // Conversation recall needs only a few items. Insert after equal scores to
+  // preserve input order, and keep full stable sorting for bulk callers.
+  const bounded = Number.isInteger(limit) && limit >= 0 && limit <= 32
+  if (limit === 0) return []
+  for (const memory of memories) {
+    if (!isRecallableMemory(memory)) continue
+    const relevance = scoreRecallKeywordOverlap(memory.content, tokens)
+    if (bounded && ranked.length === limit && relevance <= ranked[limit - 1].score) continue
+    const score = relevance === 0 ? 0 : relevance
+      * (0.7 + 0.3 * computeMemoryRetentionScore(memory, nowMs))
+      * getSupersededRecallPenalty(memory)
+    if (!bounded) {
+      ranked.push({ memory, score })
+      continue
+    }
+    let index = ranked.length
+    while (index && ranked[index - 1].score < score) index--
+    if (index === limit) continue
+    ranked.splice(index, 0, { memory, score })
+    if (ranked.length > limit) ranked.pop()
+  }
+  if (!bounded) ranked.sort((left, right) => right.score - left.score)
+  return (limit >= ranked.length ? ranked : ranked.slice(0, limit)).map(({ memory }) => memory)
 }
 
 export function getLocalDayKey(dateLike: string | Date) {
@@ -412,11 +419,12 @@ export function removeDailyMemoryEntry(
   return { ...store, [day]: filtered }
 }
 
-export function rankDailyEntries(entries: DailyMemoryEntry[], query: string) {
-  return [...entries]
+export function rankDailyEntries(entries: DailyMemoryEntry[], query: string | ReadonlySet<string>) {
+  const tokens = typeof query === 'string' ? recallTokenSet(query) : query
+  return entries
     .map((entry) => ({
       entry,
-      score: scoreRecallKeywordOverlap(entry.content, query),
+      score: scoreRecallKeywordOverlap(entry.content, tokens),
     }))
     .sort((left, right) => right.score - left.score)
     .map(({ entry }) => entry)

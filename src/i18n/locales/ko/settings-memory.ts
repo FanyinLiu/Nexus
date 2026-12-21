@@ -136,6 +136,7 @@ export const koSettingsMemory = {
   'settings.memory.context.transparency_model_blocked_paused': '동행 연속성이 일시 정지되었습니다. 기존 요약은 로컬에 남고 모델에는 전달되지 않습니다.',
   'settings.memory.context.transparency_model_blocked_no_observation': '최근 요약이 없어 모델에 전달할 내용이 없습니다.',
   'settings.memory.context.transparency_storage': '해당 정보가 있을 때 로컬 저장소에는 대략적인 동행 요약, 최근 로컬 판단, 최소한의 세션·만료 표지가 잠시 저장될 수 있으며 원본 창 제목, 스크린샷, 클립보드 본문, 원본 신호는 저장하지 않습니다.',
+  'settings.memory.context.clear_recent_failed': '일부 데이터가 기기에 남아 있을 수 있습니다. 다시 지워 주세요.',
   'settings.memory.context.clear_recent_summary': '최근 동행 데이터 지우기',
   'settings.memory.context.recent_summary_row': '최근 동행 요약',
   'settings.memory.context.recent_summary_status_present': '기록됨',

@@ -1,10 +1,12 @@
-import { memo, useEffect, useMemo, useReducer, useState, useSyncExternalStore } from 'react'
+import { memo, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import { PetControlIcon } from '../../components/PetControlIcon.tsx'
 import type { ConfirmFn } from '../../components/useConfirm.ts'
 import {
-  clearRecentCompanionCheckInDecision,
-  clearRecentCompanionSummary,
+  clearRecentCompanionData,
+  recentCompanionClearPending,
+  recentCompanionClearRevision,
+  subscribeRecentCompanionClear,
   loadRecentCompanionCheckInDecision,
   loadRecentCompanionSummary,
   recentCompanionCheckInDecisionToDecision,
@@ -155,7 +157,7 @@ export const MemorySectionV3 = memo(function MemorySectionV3({
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingContent, setEditingContent] = useState('')
   const [editError, setEditError] = useState<string | null>(null)
-  const [recentRevision, refreshRecent] = useReducer((value: number) => value + 1, 0)
+  const recentRevision = useSyncExternalStore(subscribeRecentCompanionClear, recentCompanionClearRevision, recentCompanionClearRevision)
 
   const focusedLongTermIds = useMemo(() => new Set([
     ...(memoryFocus?.longTermIds ?? []),
@@ -166,13 +168,9 @@ export const MemorySectionV3 = memo(function MemorySectionV3({
     ...(memoryFocus?.semanticIds ?? []),
   ]), [memoryFocus])
   const focusedCount = focusedLongTermIds.size + focusedDailyIds.size
-  const recentSummary = useMemo(() => {
+  const { recentSummary, recentDecision } = useMemo(() => {
     void recentRevision
-    return loadRecentCompanionSummary()
-  }, [recentRevision])
-  const recentDecision = useMemo(() => {
-    void recentRevision
-    return loadRecentCompanionCheckInDecision()
+    return { recentSummary: loadRecentCompanionSummary(), recentDecision: loadRecentCompanionCheckInDecision() }
   }, [recentRevision])
 
   const diagnostics = resolveDesktopContextDiagnostics({
@@ -246,11 +244,9 @@ export const MemorySectionV3 = memo(function MemorySectionV3({
 
   const translateDiagnostic = (value: DesktopContextDiagnosticText) =>
     value.params ? ti(value.key, value.params) : ti(value.key)
-  const clearRecent = () => {
-    clearRecentCompanionCheckInDecision()
-    clearRecentCompanionSummary()
-    refreshRecent()
-  }
+  const clearPending = recentCompanionClearPending()
+  const clearDisabled = !clearPending && !companionTransparencyView.clearRecentSummaryAction.enabled
+  const clearHint = clearPending ? ti('settings.memory.context.clear_recent_failed') : clearUnavailableText
 
   // Picking an Ollama model probes it once so the status line can say
   // "ready", "not installed (ollama pull …)" or "Ollama not running".
@@ -420,15 +416,15 @@ export const MemorySectionV3 = memo(function MemorySectionV3({
         />
         <SettingsV3Row
           label={ti(companionTransparencyView.clearRecentSummaryAction.labelKey)}
-          hint={clearUnavailableText}
-          disabled={!companionTransparencyView.clearRecentSummaryAction.enabled}
+          hint={clearHint}
+          disabled={clearDisabled}
         >
           <button
             type="button"
             className="settings-v3-action"
-            disabled={!companionTransparencyView.clearRecentSummaryAction.enabled}
-            title={clearUnavailableText ?? ti(companionTransparencyView.clearRecentSummaryAction.labelKey)}
-            onClick={clearRecent}
+            disabled={clearDisabled}
+            title={clearHint ?? ti(companionTransparencyView.clearRecentSummaryAction.labelKey)}
+            onClick={clearRecentCompanionData}
           >
             {ti(companionTransparencyView.clearRecentSummaryAction.labelKey)}
           </button>

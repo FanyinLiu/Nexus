@@ -204,7 +204,7 @@ export type ContradictionDetectorDeps = {
   /** Cosine similarity between two embeddings. */
   cosine: (left: number[], right: number[]) => number
   /** Keyword ranking used to pre-filter existing memories per new one. */
-  keywordRank: (memories: MemoryItem[], query: string) => MemoryItem[]
+  keywordRank: (memories: readonly MemoryItem[], query: string, limit: number) => MemoryItem[]
   /** How many existing memories are embedded per new memory (default 8). */
   prefilterPerNew?: number
   /** Cap on returned candidates (default 20). */
@@ -247,7 +247,7 @@ export async function detectContradictions(
     if (!newEmbedding.length) continue
     newEmbeddings.set(newMemory.id, newEmbedding)
 
-    const topExisting = deps.keywordRank([...existingMemories], newMemory.content).slice(0, prefilterPerNew)
+    const topExisting = deps.keywordRank(existingMemories, newMemory.content, prefilterPerNew).slice(0, prefilterPerNew)
     for (const existing of topExisting) {
       if (existing.id === newMemory.id) continue
       if (existingEmbeddings.has(existing.id)) {

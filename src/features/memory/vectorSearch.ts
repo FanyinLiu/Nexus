@@ -1,3 +1,5 @@
+import { invalidateMemoryWork, memoryRevision } from './memoryRevision.ts'
+import { normalizeVector } from '../../lib/normalize.ts'
 import { LOCAL_HASH_MEMORY_MODEL_ID } from './constants.ts'
 import { resolveMemoryEmbeddingModelSetting } from './memoryEmbeddingAuto.ts'
 import {
@@ -12,7 +14,6 @@ export type { MemoryEmbeddingPurpose } from './ollamaEmbedding.ts'
 const localHashDimensions = 256
 const MAX_CACHE_SIZE = 1000
 const embeddingCache = new Map<string, Promise<number[]>>()
-let remoteVectorRuntimePromise: Promise<typeof import('./vectorSearchRuntime.ts')> | null = null
 
 function setEmbeddingCache(key: string, value: Promise<number[]>): void {
   if (embeddingCache.size >= MAX_CACHE_SIZE) {
@@ -29,6 +30,7 @@ function setEmbeddingCache(key: string, value: Promise<number[]>): void {
  * memory clear has to empty this map even though only vectors are stored.
  */
 export function clearMemoryEmbeddingCache(): void {
+  invalidateMemoryWork()
   embeddingCache.clear()
 }
 
@@ -41,7 +43,8 @@ export function clearMemoryEmbeddingCacheForText(text: string): void {
   const compact = String(text).replace(/\s+/g, ' ').trim()
   const normalized = normalizeForEmbedding(text)
   if (!compact && !normalized) return
-  for (const key of [...embeddingCache.keys()]) {
+  invalidateMemoryWork()
+  for (const key of embeddingCache.keys()) {
     if ((compact && key.endsWith(`::${compact}`)) || (normalized && key.endsWith(`::${normalized}`))) {
       embeddingCache.delete(key)
     }
@@ -54,55 +57,27 @@ function normalizeForEmbedding(text: string) {
   return text.toLowerCase().replace(/\s+/g, ' ').trim()
 }
 
-function normalizeVector(values: ArrayLike<number>) {
-  const raw = Array.from(values, (value) => Number(value) || 0)
-  const magnitude = Math.hypot(...raw)
-
-  if (!magnitude) {
-    return raw
-  }
-
-  return raw.map((value) => value / magnitude)
-}
-
-function hashToken(token: string) {
-  let hash = 2166136261
-
-  for (let index = 0; index < token.length; index += 1) {
-    hash ^= token.charCodeAt(index)
-    hash = Math.imul(hash, 16777619)
-  }
-
-  return hash >>> 0
-}
-
-function buildLocalHashTokens(text: string) {
-  const normalized = normalizeForEmbedding(text)
-  const wordTokens = normalized.split(/[^\p{L}\p{N}]+/u).filter(Boolean)
-  const compact = normalized.replace(/\s+/g, '')
-  const ngrams: string[] = []
-
-  for (let size = 2; size <= 3; size += 1) {
-    if (compact.length < size) continue
-
-    for (let index = 0; index <= compact.length - size; index += 1) {
-      ngrams.push(compact.slice(index, index + size))
-    }
-  }
-
-  return [...wordTokens, ...ngrams]
-}
-
-function buildLocalHashEmbedding(text: string) {
+function buildLocalHashEmbedding(normalized: string) {
   const vector = new Float32Array(localHashDimensions)
 
-  for (const token of buildLocalHashTokens(text)) {
-    const hash = hashToken(token)
-    const index = hash % localHashDimensions
-    const sign = hash % 2 === 0 ? 1 : -1
-    vector[index] += sign * (1 + Math.log1p(token.length))
+  // Hash UTF-16 ranges in the original order. Materializing every bigram
+  // and trigram doubles the number of temporary strings on long notes.
+  function add(text: string, start: number, length: number) {
+    let hash = 2166136261
+    for (let i = start; i < start + length; i++) {
+      hash = Math.imul(hash ^ text.charCodeAt(i), 16777619)
+    }
+    const index = (hash >>> 0) % localHashDimensions
+    vector[index] += (hash % 2 === 0 ? 1 : -1) * (1 + Math.log1p(length))
   }
 
+  for (const word of normalized.split(/[^\p{L}\p{N}]+/u)) {
+    if (word) add(word, 0, word.length)
+  }
+  const compact = normalized.replace(/\s+/g, '')
+  for (let size = 2; size <= 3; size++) {
+    for (let i = 0; i <= compact.length - size; i++) add(compact, i, size)
+  }
   return normalizeVector(vector)
 }
 
@@ -141,14 +116,6 @@ function normalizeModelId(model: string) {
   return isLocalHashMemoryModel(trimmed) ? LOCAL_HASH_MEMORY_MODEL_ID : trimmed
 }
 
-async function getRemoteVectorRuntime() {
-  if (!remoteVectorRuntimePromise) {
-    remoteVectorRuntimePromise = import('./vectorSearchRuntime.ts')
-  }
-
-  return remoteVectorRuntimePromise
-}
-
 export async function warmupMemoryVectorModel(model: string) {
   model = resolveMemoryEmbeddingModelSetting(model)
   if (isLocalHashMemoryModel(model)) {
@@ -162,7 +129,7 @@ export async function warmupMemoryVectorModel(model: string) {
     return
   }
 
-  const runtime = await getRemoteVectorRuntime()
+  const runtime = await import('./vectorSearchRuntime.ts')
   await runtime.warmupRemoteMemoryVectorModel(model)
 }
 
@@ -181,11 +148,14 @@ async function cachedEmbedding(cacheKey: string, compute: () => Promise<number[]
   const nextEmbedding = compute()
   setEmbeddingCache(cacheKey, nextEmbedding)
 
+  let valid = false
   try {
-    return await nextEmbedding
-  } catch (error) {
-    embeddingCache.delete(cacheKey)
-    throw error
+    const vector = await nextEmbedding
+    valid = vector.length > 0
+    return vector
+  } finally {
+    // A late failure must not evict a newer request for the same text.
+    if (!valid && embeddingCache.get(cacheKey) === nextEmbedding) embeddingCache.delete(cacheKey)
   }
 }
 
@@ -205,6 +175,7 @@ export async function embedMemorySearchTextWithModel(
   options: { reportStatus?: boolean } = {},
 ): Promise<MemoryEmbeddingResult> {
   const normalizedText = normalizeForEmbedding(text)
+  const revision = memoryRevision
   const requestedModel = normalizeModelId(model)
 
   if (!normalizedText) {
@@ -228,6 +199,7 @@ export async function embedMemorySearchTextWithModel(
       }
     }
 
+    if (revision !== memoryRevision) return { embedding: [], model: requestedModel }
     return {
       embedding: await cachedEmbedding(
         `${LOCAL_HASH_MEMORY_MODEL_ID}::${normalizedText}`,
@@ -242,7 +214,7 @@ export async function embedMemorySearchTextWithModel(
       return buildLocalHashEmbedding(normalizedText)
     }
 
-    const runtime = await getRemoteVectorRuntime()
+    const runtime = await import('./vectorSearchRuntime.ts')
     return runtime.embedRemoteMemorySearchText(normalizedText, model)
   })
   return { embedding, model: requestedModel }
@@ -260,23 +232,34 @@ export async function embedMemoryTextsWithModel(
   purpose: MemoryEmbeddingPurpose = 'document',
   options: { reportStatus?: boolean } = {},
 ): Promise<{ embeddings: number[][]; model: string }> {
+  const revision = memoryRevision
   const requestedModel = normalizeModelId(model)
   if (isOllamaMemoryModel(requestedModel) && !isOllamaMemoryModelCoolingDown(requestedModel)) {
-    const modelTexts = texts.map((text) => String(text).replace(/\s+/g, ' ').trim())
-    const keys = modelTexts.map((text) => `${requestedModel}::${purpose}::${text}`)
-    const pending = [...new Set(modelTexts.filter((text, index) => text && !embeddingCache.has(keys[index])))]
+    // Keep this batch independent of global cache eviction. Register misses
+    // synchronously so overlapping searches can share the same in-flight rows.
+    const rows = new Map<string, Promise<number[]>>()
+    const pending: string[] = []
+    let batch: Promise<number[][]> | undefined
     try {
-      if (pending.length) {
-        const vectors = await embedTextsWithOllama(pending, requestedModel, purpose, options)
-        pending.forEach((text, index) => {
-          setEmbeddingCache(`${requestedModel}::${purpose}::${text}`, Promise.resolve(vectors[index] ?? []))
+      const embeddings = await Promise.all(texts.map((raw) => {
+        const text = String(raw).replace(/\s+/g, ' ').trim()
+        if (!text) return []
+        const existing = rows.get(text)
+        if (existing) return existing
+        const row = cachedEmbedding(`${requestedModel}::${purpose}::${text}`, async () => {
+          const index = pending.push(text) - 1
+          // Wait for the synchronous map to collect all missing texts.
+          batch ??= Promise.resolve().then(() => revision === memoryRevision
+            ? embedTextsWithOllama(pending, requestedModel, purpose, options)
+            : [])
+          return (await batch)[index] ?? []
         })
-      }
-      const embeddings = await Promise.all(modelTexts.map((text, index) => (
-        text ? (embeddingCache.get(keys[index]) ?? embedMemorySearchText(text, requestedModel, purpose)) : Promise.resolve([])
-      )))
-      return { embeddings, model: requestedModel }
+        rows.set(text, row)
+        return row
+      }))
+      return { embeddings: revision === memoryRevision ? embeddings : [], model: requestedModel }
     } catch {
+      if (revision !== memoryRevision) return { embeddings: [], model: requestedModel }
       // Fall through to the hash for the whole batch.
     }
   }

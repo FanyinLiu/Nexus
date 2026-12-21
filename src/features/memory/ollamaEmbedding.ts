@@ -1,3 +1,4 @@
+import { memoryRevision } from './memoryRevision.ts'
 /**
  * Ollama embedding backend for long-term memory recall.
  *
@@ -12,6 +13,7 @@
  * settings panel can show it instead of failing silently.
  */
 
+import { normalizeVector } from '../../lib/normalize.ts'
 import type { TranslationKey } from '../../types/i18n.ts'
 import { getRedactedLogErrorMessage } from '../../lib/logRedaction.ts'
 
@@ -208,14 +210,6 @@ async function defaultTransport(request: OllamaEmbedRequest): Promise<OllamaEmbe
   return { ok: true, embeddings }
 }
 
-function normalizeVector(values: ArrayLike<number>) {
-  const raw = Array.from(values, (value) => Number(value) || 0)
-  let sum = 0
-  for (const value of raw) sum += value * value
-  const magnitude = Math.sqrt(sum)
-  return magnitude ? raw.map((value) => value / magnitude) : raw
-}
-
 /**
  * User-facing explanation for a failed Ollama call. Returns a translation
  * key plus params instead of prose so every locale (and the Settings status
@@ -273,6 +267,7 @@ export async function embedTextsWithOllama(
     throw new OllamaEmbeddingError(current?.code ?? 'unreachable', notice.key)
   }
 
+  const revision = memoryRevision
   const transport = transportOverride ?? defaultTransport
   const results: number[][] = []
   for (let start = 0; start < texts.length; start += MAX_BATCH) {
@@ -292,6 +287,7 @@ export async function embedTextsWithOllama(
       }
     }
 
+    if (revision !== memoryRevision) return []
     if (!result.ok) {
       const notice = describeOllamaEmbedFailure(result.code, ollamaModel)
       // Diagnostic only: the UI renders `notice`, never the provider reply.

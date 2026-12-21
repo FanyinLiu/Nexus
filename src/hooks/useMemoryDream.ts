@@ -9,7 +9,6 @@ import {
   shouldRunDream,
 } from '../features/autonomy/memoryDream.ts'
 import { applyDecayBatch } from '../features/memory/decay.ts'
-import { clusterMemories, findBestCluster } from '../features/memory/clustering.ts'
 import { archiveMemories, identifyArchiveCandidates } from '../features/memory/coldArchive.ts'
 import {
   applyContradictionResolutions,
@@ -19,14 +18,7 @@ import { rebuildNarrative } from '../features/memory/narrativeMemory.ts'
 import { commitLongTermMemoryCap } from '../features/memory/memoryCapCommit.ts'
 import { rankMemories } from '../features/memory/memory.ts'
 import { cosineSimilarity, embedMemorySearchText } from '../features/memory/vectorSearch.ts'
-import {
-  buildReflectionPrompt,
-  extractReflectionsFromMemories,
-  mergeReflections,
-  parseReflectionResponse,
-  selectCallbackCandidates,
-  type ReflectionCandidate,
-} from '../features/memory/reflectionGenerator.ts'
+import type { ReflectionCandidate } from '../features/memory/reflectionGenerator.ts'
 import {
   enqueueCallbacks,
   loadCallbackQueue,
@@ -36,11 +28,6 @@ import {
   loadEmotionHistory,
   loadRelationshipHistory,
 } from '../features/autonomy/stateTimeline.ts'
-import {
-  buildSkillDistillationPrompt,
-  formatSkillAsMemory,
-  parseSkillDistillationResponse,
-} from '../features/autonomy/skillDistillation.ts'
 import {
   AUTONOMY_DREAM_LOG_STORAGE_KEY,
   appendMemoryOpLog,
@@ -182,9 +169,15 @@ export function useMemoryDream({
 
       try {
       enterDreaming()
+      const snapshot = memoriesRef.current
+      const dailySnapshot = dailyMemoriesRef.current
+      const stale = () => busyRef?.current || settingsRef.current !== settings
+        || settingsRef.current.memoryPaused || memoriesRef.current !== snapshot
+        || dailyMemoriesRef.current !== dailySnapshot
+      if (stale()) return
       const startedAt = new Date().toISOString()
       // Flatten DailyMemoryStore into a flat array of DailyMemoryEntry
-      const dailyEntries = Object.values(dailyMemoriesRef.current).flat()
+      const dailyEntries = Object.values(dailySnapshot).flat()
 
       appendDebugConsoleEvent({
         source: 'autonomy',
@@ -198,6 +191,7 @@ export function useMemoryDream({
         temperature: number,
         maxTokens: number,
       ) => {
+        if (stale()) return null
         const gate = getBackgroundChatGate(policyInput)
         if (!gate.allowed) {
           if (gate.shouldNotify) {
@@ -248,6 +242,13 @@ export function useMemoryDream({
       if (!response?.content) return
 
       recordUsage('dream', `${system}\n${user}`, response.content, { modelId: settings.model })
+      if (stale()) return
+      const {
+        buildSkillDistillationPrompt, formatSkillAsMemory, parseSkillDistillationResponse,
+        buildReflectionPrompt, extractReflectionsFromMemories, mergeReflections,
+        parseReflectionResponse, selectCallbackCandidates, clusterArchiveCandidates,
+      } = await import('../features/memory/dreamProcessing.ts')
+      if (stale()) return
       const ops = parseDreamResponse(response.content)
       const now = new Date().toISOString()
 
@@ -347,21 +348,10 @@ export function useMemoryDream({
       // which would archive the same memories twice and double-write the
       // archive store. Compute against a snapshot of the current memories
       // ref OUTSIDE the updater, then setMemories with the final array.
-      const snapshot = memoriesRef.current
+      if (stale()) return
       const edited = applyDreamEdits(snapshot, ops, now)
       let updated = edited.memories
       const prunedIds = edited.archivedIds
-      if (prunedIds.length > 0) {
-        appendMemoryOpLog([{
-          id: `memory-op-dream-prune-${Date.parse(now) || 0}`,
-          at: now,
-          actor: 'dream',
-          op: 'DELETE',
-          targetIds: prunedIds,
-          reason: 'dream-prune',
-        }])
-      }
-
       // 3. Add new memories from dream
       for (const newMem of ops.newMemories) {
         updated.push({
@@ -442,27 +432,26 @@ export function useMemoryDream({
         }
       }
 
-      // 6. Semantic clustering + cold archiving (side-effecting; must
-      // run exactly once)
-      const clusters = clusterMemories(updated)
-      const clusterCount = clusters.length
-
-      const clusterIdMap = new Map<string, string>()
-      for (const cluster of clusters) {
-        for (const memberId of cluster.memberIds) {
-          clusterIdMap.set(memberId, cluster.id)
-        }
-      }
-      for (const m of updated) {
-        if (!clusterIdMap.has(m.id)) {
-          const bestId = findBestCluster(m, clusters)
-          if (bestId) clusterIdMap.set(m.id, bestId)
-        }
+      // Embedding can outlive a user edit. Discard the stale run before
+      // writing the operation log, archive, or active store.
+      if (stale()) return
+      if (prunedIds.length > 0) {
+        appendMemoryOpLog([{
+          id: `memory-op-dream-prune-${Date.parse(now) || 0}`,
+          at: now,
+          actor: 'dream',
+          op: 'DELETE',
+          targetIds: prunedIds,
+          reason: 'dream-prune',
+        }])
       }
 
       let archivedCount = 0
+      let clusterCount = 0
       const candidates = identifyArchiveCandidates(updated)
       if (candidates.length > 0) {
+        const { clusterIdMap, count } = clusterArchiveCandidates(updated, candidates)
+        clusterCount = count
         const { active } = archiveMemories(updated, candidates, clusterIdMap)
         archivedCount = candidates.length
         updated = active

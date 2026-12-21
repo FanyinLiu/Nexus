@@ -140,12 +140,20 @@ export function applyDreamEdits(
   ops: Pick<DreamOperations, 'updates' | 'pruneIds'>,
   now: string,
 ): { memories: MemoryItem[]; archivedIds: string[] } {
-  const archivedIds = ops.pruneIds.filter((id) => {
-    const memory = memories.find((item) => item.id === id)
-    return Boolean(memory) && !isProtectedMemory(memory!)
+  // Index only requested IDs and preserve first-match semantics for old imports.
+  const targets = new Map<string, number>()
+  for (const id of ops.pruneIds) targets.set(id, -1)
+  for (const { id } of ops.updates) targets.set(id, -1)
+  if (!targets.size) return { memories: memories.slice(), archivedIds: [] }
+  memories.forEach((memory, i) => {
+    if (targets.get(memory.id) === -1) targets.set(memory.id, i)
+  })
+  const archivedIds = ops.pruneIds.filter(id => {
+    const memory = memories[targets.get(id)!]
+    return memory && !isProtectedMemory(memory)
   })
   const archived = new Set(archivedIds)
-  let next = memories.map((memory) => (
+  const next = memories.map((memory) => (
     archived.has(memory.id)
       ? {
           ...memory,
@@ -158,26 +166,23 @@ export function applyDreamEdits(
   ))
 
   for (const update of ops.updates) {
-    const index = next.findIndex((memory) => memory.id === update.id)
+    const index = targets.get(update.id)!
     if (index < 0) continue
     const existing = next[index]!
     if (isProtectedMemory(existing)) continue
     const mergedRelated = [...new Set([...(existing.relatedIds ?? []), ...archivedIds])]
     const contentChanged = update.content !== existing.content
-    next = next.map((memory, memoryIndex) => {
-      if (memoryIndex !== index) return memory
-      const updated: MemoryItem = {
-        ...existing,
-        content: update.content,
-        lastUsedAt: now,
-        updatedAt: now,
-        schemaVersion: MEMORY_RECORD_SCHEMA_VERSION,
-        status: existing.status === 'archived' ? 'archived' : (existing.status ?? 'active'),
-        relatedIds: mergedRelated.length ? mergedRelated : undefined,
-      }
-      if (contentChanged) delete updated.loopKeyPoint
-      return updated
-    })
+    const updated: MemoryItem = {
+      ...existing,
+      content: update.content,
+      lastUsedAt: now,
+      updatedAt: now,
+      schemaVersion: MEMORY_RECORD_SCHEMA_VERSION,
+      status: existing.status === 'archived' ? 'archived' : (existing.status ?? 'active'),
+      relatedIds: mergedRelated.length ? mergedRelated : undefined,
+    }
+    if (contentChanged) delete updated.loopKeyPoint
+    next[index] = updated
   }
 
   return { memories: next, archivedIds }

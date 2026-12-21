@@ -40,7 +40,6 @@ import {
   gatherAutonomyContext,
 } from '../../features/autonomy/v2/contextGatherer.ts'
 import type { ChatCaller } from '../../features/autonomy/v2/decisionEngine.ts'
-import { runAutonomyDecision } from '../../features/autonomy/v2/orchestrator.ts'
 import type { LoadedPersona } from '../../features/autonomy/v2/personaTypes.ts'
 import {
   computeConsiderationCadence,
@@ -284,6 +283,7 @@ export function useAutonomyV2Engine(opts: UseAutonomyV2EngineOptions) {
 
     inflightRef.current = true
     try {
+      const { runAutonomyDecision } = await import('../../features/autonomy/v2/orchestrator.ts')
       const outcome = await runAutonomyDecision({
         context,
         persona,

@@ -96,6 +96,27 @@ export function readMemoryDataFiles(): Record<string, string> {
   return files
 }
 
+function clearRecallState() {
+  clearMemoryEmbeddingCache()
+  resetMemoryRecallIndexLedger()
+  resetOllamaEmbeddingState()
+}
+
+// The sending window owns persistence. Only invalidate local derived data.
+// An empty broadcast can also mean clear-all when this window has no rows.
+export function invalidateReplacedMemories(previous: MemoryItem[], next: MemoryItem[]) {
+  if (!next.length) return clearRecallState()
+  const contents = new Map(next.map(item => [item.id, item.content]))
+  for (const item of previous) {
+    if (contents.get(item.id) !== item.content) forgetRecallEntry(item)
+  }
+}
+
+function forgetRecallEntry(memory: MemoryItem) {
+  forgetMemoryFromRecallIndexLedger(memory.id)
+  clearMemoryEmbeddingCacheForText(memory.content)
+}
+
 /**
  * Delete one memory's wording from the persisted stores.
  * The row is held in the session buffer and is not written back.
@@ -105,9 +126,7 @@ export function purgeDeletedMemory(memory: MemoryItem, at = new Date().toISOStri
   // Keep a hash-only tombstone so the extraction path cannot re-add the same
   // wording on the next mention. Clear-all wipes the whole tombstone store.
   rememberForgottenMemory(memory.content)
-  // Cache keys and the per-model ledger both quote the removed memory.
-  forgetMemoryFromRecallIndexLedger(memory.id)
-  clearMemoryEmbeddingCacheForText(memory.content)
+  forgetRecallEntry(memory)
   const needles = memoryPlaintextNeedles(memory)
   applyPurge({
     ids: [memory.id],
@@ -133,12 +152,7 @@ export async function purgeClearedMemories(
   at = new Date().toISOString(),
 ): Promise<unknown> {
   clearDeletedMemorySession()
-  // Renderer-side recall state survives the stores unless it is reset here:
-  // cached vectors (keyed by the memory text), the per-model session index
-  // ledger, and the Ollama status line.
-  clearMemoryEmbeddingCache()
-  resetMemoryRecallIndexLedger()
-  resetOllamaEmbeddingState()
+  clearRecallState()
   const needles = [
     ...memories.flatMap((memory) => memoryPlaintextNeedles(memory)),
     ...Object.values(daily).flatMap((entries) => entries.map((entry) => entry.content)),
@@ -156,7 +170,11 @@ export async function purgeClearedMemories(
   // leave a store on disk and skip the LevelDB compaction.
   await clearLongTermMemoryStore()
   await resetLocalStorage()
-  return requestVectorPurge(memories.map((memory) => memory.id), true, needles)
+  const ids = memories.map(memory => memory.id)
+  for (const entries of Object.values(daily)) {
+    for (const entry of entries) ids.push(entry.id)
+  }
+  return requestVectorPurge(ids, true, needles)
 }
 
 function applyPurge(request: MemoryPurgeRequest): void {
@@ -227,7 +245,7 @@ function requestVectorPurge(
     // needles it can empty the live rows and still leave the text on disk.
     // A failed clear must reach the settings caller: reporting success while
     // the vector snapshot still holds memory text is a privacy defect.
-    return pet.memoryVectorClear({ needles: [...needles] }).catch((error: unknown) => {
+    return pet.memoryVectorClear({ needles: [...needles], ids: [...ids] }).catch((error: unknown) => {
       log.warn('memory vector clear failed', {
         source: 'memory-vector-clear',
         count: ids.length,

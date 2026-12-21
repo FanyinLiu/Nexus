@@ -136,6 +136,7 @@ export const enSettingsMemory = {
   'settings.memory.context.transparency_model_blocked_paused': 'Continuity is paused; the existing summary stays local and does not reach the model.',
   'settings.memory.context.transparency_model_blocked_no_observation': 'No recent summary exists, so nothing reaches the model.',
   'settings.memory.context.transparency_storage': 'When available, local storage may briefly include a coarse companion summary, a recent local quiet/check-in decision, and minimal session/expiry markers; raw window titles, screenshots, clipboard text, and raw signals are not stored.',
+  'settings.memory.context.clear_recent_failed': 'Some data may still be on this device. Select Clear again to retry.',
   'settings.memory.context.clear_recent_summary': 'Clear recent companion data',
   'settings.memory.context.recent_summary_row': 'Recent companion summary',
   'settings.memory.context.recent_summary_status_present': 'Recorded',

@@ -223,28 +223,28 @@ test('long-term memory round-trips through the IPC handlers and clear removes it
   const sender = harness.trustedSender('panel')
   const filePath = path.join(harness.userDataPath, 'memory', 'long-term-memory.json')
 
-  assert.deepEqual(await harness.invoke('memory:long-term-load', sender), { exists: false, memories: [] })
+  assert.deepEqual(await harness.invoke('memory:long-term-load', sender), { exists: false, memories: [], revision: 0 })
 
   assert.deepEqual(
     await harness.invoke('memory:long-term-save', sender, { memories: SYNTHETIC_ROWS }),
-    { ok: true, count: 2 },
+    { ok: true, count: 2, revision: 1 },
   )
   const onDisk = await fs.readFile(filePath, 'utf8')
   assert.match(onDisk, /synthetic memory alpha/)
   assert.deepEqual(
     await harness.invoke('memory:long-term-load', sender),
-    { exists: true, memories: SYNTHETIC_ROWS },
+    { exists: true, memories: SYNTHETIC_ROWS, revision: 1 },
   )
 
-  assert.deepEqual(await harness.invoke('memory:long-term-clear', sender), { ok: true })
-  assert.deepEqual(await harness.invoke('memory:long-term-load', sender), { exists: false, memories: [] })
+  assert.deepEqual(await harness.invoke('memory:long-term-clear', sender), { ok: true, revision: 2 })
+  assert.deepEqual(await harness.invoke('memory:long-term-load', sender), { exists: false, memories: [], revision: 2 })
   await assert.rejects(() => fs.access(filePath))
 
   // An unbound sender cannot resurrect or write rows after the clear.
   await assert.rejects(
     () => harness.invoke('memory:long-term-save', harness.untrustedSender(), { memories: SYNTHETIC_ROWS }),
   )
-  assert.deepEqual(await harness.invoke('memory:long-term-load', sender), { exists: false, memories: [] })
+  assert.deepEqual(await harness.invoke('memory:long-term-load', sender), { exists: false, memories: [], revision: 2 })
 })
 
 test('long-term load rejects an untrusted sender instead of returning seeded rows', async (t) => {
@@ -253,7 +253,7 @@ test('long-term load rejects an untrusted sender instead of returning seeded row
 
   assert.deepEqual(
     await harness.invoke('memory:long-term-save', sender, { memories: SYNTHETIC_ROWS }),
-    { ok: true, count: 2 },
+    { ok: true, count: 2, revision: 1 },
   )
 
   const outcome = await harness
@@ -266,7 +266,7 @@ test('long-term load rejects an untrusted sender instead of returning seeded row
   // from the sender guard rather than from an empty store.
   assert.deepEqual(
     await harness.invoke('memory:long-term-load', sender),
-    { exists: true, memories: SYNTHETIC_ROWS },
+    { exists: true, memories: SYNTHETIC_ROWS, revision: 1 },
   )
 })
 
