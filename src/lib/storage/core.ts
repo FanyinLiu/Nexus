@@ -6,6 +6,8 @@
 //
 // Domain modules under ./ build on top of these primitives.
 
+import type { MutationLock } from '../mutationLock.ts'
+import { createLogger } from '../logger.ts'
 import { getRedactedLogErrorMessage } from '../logRedaction.ts'
 import {
   DURABLE_STORAGE_FLUSH_EVENT,
@@ -200,7 +202,7 @@ interface StorageSyncMessage {
 // Subscriber registry: key → set of callbacks
 const subscribers = new Map<string, Set<(value: unknown) => void>>()
 
-function notifySubscribers(key: string, value: unknown): void {
+export function notifySubscribers(key: string, value: unknown): void {
   const cbs = subscribers.get(key)
   if (cbs) {
     for (const cb of cbs) {
@@ -231,7 +233,10 @@ if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
  */
 export function broadcastWrite(key: string, value: unknown): void {
   if (!syncChannel) return
-  const msg: StorageSyncMessage = { key, value, timestamp: Date.now() }
+  // Chat subscribers re-read the latest persisted snapshot. Broadcast an
+  // invalidation only, avoiding a second structured clone of the transcript.
+  const chat = key === CHAT_STORAGE_KEY || key === CHAT_SESSIONS_STORAGE_KEY
+  const msg: StorageSyncMessage = { key, value: chat ? undefined : value, timestamp: Date.now() }
   try { syncChannel.postMessage(msg) } catch { /* channel may be closed */ }
 }
 
@@ -273,11 +278,31 @@ export function writeJson<T>(key: string, value: T): void {
   broadcastWrite(key, value)
 }
 
-// Module-shared timer table so the same key debounced from anywhere collapses
-// to a single pending write. pendingValues tracks the latest value for each
-// key so we can flush synchronously on page unload.
-const debouncedTimers = new Map<string, number>()
-const pendingValues = new Map<string, unknown>()
+// One entry owns both the timer and its input. Cancelling a write also
+// drops any staged edits, including on privacy purge and update shutdown.
+const pendingWrites = new Map<string, { timer: number | null; input: unknown; resolve: () => unknown }>()
+const waitingForLock = new Set<string>()
+
+// A queued lock holds only the key. Replacing or purging the entry releases
+// the old payload immediately, even when another window is suspended.
+function requestPendingFlush(key: string, lock: MutationLock) {
+  const entry = pendingWrites.get(key)
+  if (!entry) return
+  entry.timer = null
+  if (waitingForLock.has(key)) return
+  waitingForLock.add(key)
+  void lock(() => {
+    waitingForLock.delete(key)
+    if (pendingWrites.get(key)?.timer === null) flushPendingKey(key)
+  }).catch(() => {
+    waitingForLock.delete(key)
+    createLogger('storage').error('Pending write lock unavailable')
+  })
+}
+
+export function pendingWriteInput(key: string): unknown {
+  return pendingWrites.get(key)?.input
+}
 
 /**
  * Write every debounced localStorage value now.
@@ -286,20 +311,27 @@ const pendingValues = new Map<string, unknown>()
  */
 export function flushPendingStorageWrites(): boolean {
   let ok = true
-  for (const [key, value] of [...pendingValues]) {
-    const timerId = debouncedTimers.get(key)
-    if (timerId) window.clearTimeout(timerId)
-    try {
-      window.localStorage.setItem(key, JSON.stringify(value))
-      mirrorCompanionLocalDataWrite(key, value)
-      broadcastWrite(key, value)
-      pendingValues.delete(key)
-      debouncedTimers.delete(key)
-    } catch {
-      ok = false
-    }
+  for (const key of [...pendingWrites.keys()]) {
+    if (!flushPendingKey(key)) ok = false
   }
   return ok
+}
+
+function flushPendingKey(key: string): boolean {
+  const entry = pendingWrites.get(key)
+  if (!entry) return true
+  if (entry.timer !== null) window.clearTimeout(entry.timer)
+  try {
+    const value = entry.resolve()
+    window.localStorage.setItem(key, JSON.stringify(value))
+    mirrorCompanionLocalDataWrite(key, value)
+    broadcastWrite(key, value)
+    if (pendingWrites.get(key) === entry) pendingWrites.delete(key)
+    return true
+  } catch (err) {
+    createLogger('storage').error('Pending write failed', { keyLength: key.length, invalidJson: err instanceof SyntaxError })
+    return false
+  }
 }
 
 export type DurableMemoryV2Snapshot = {
@@ -389,23 +421,23 @@ if (typeof window !== 'undefined') {
  * A purge or a newer remote copy must not be overwritten when the timer fires.
  */
 export function cancelDebouncedWrite(key: string): void {
-  const existing = debouncedTimers.get(key)
-  if (existing) window.clearTimeout(existing)
-  debouncedTimers.delete(key)
-  pendingValues.delete(key)
+  const existing = pendingWrites.get(key)
+  if (existing?.timer != null) window.clearTimeout(existing.timer)
+  pendingWrites.delete(key)
 }
 
-export function writeJsonDebounced<T>(key: string, value: T, delayMs = 500): void {
-  const existing = debouncedTimers.get(key)
-  if (existing) {
-    window.clearTimeout(existing)
-  }
-  pendingValues.set(key, value)
-  debouncedTimers.set(key, window.setTimeout(() => {
-    debouncedTimers.delete(key)
-    pendingValues.delete(key)
-    writeJson(key, value)
-  }, delayMs))
+export function writeJsonDebounced<T>(
+  key: string, input: T, delayMs = 500,
+  batch?: { materialize: (input: T) => unknown; lock: MutationLock },
+): void {
+  cancelDebouncedWrite(key)
+  const resolve = () => batch ? batch.materialize(input) : input
+  const timer = window.setTimeout(() => {
+    if (batch) return requestPendingFlush(key, batch.lock)
+    pendingWrites.delete(key)
+    writeJson(key, input)
+  }, delayMs)
+  pendingWrites.set(key, { timer, input, resolve })
 }
 
 export function createId(prefix: string) {

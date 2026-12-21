@@ -86,20 +86,36 @@ export async function migrateKeysToVault(settings: AppSettings): Promise<AppSett
   return stripKeys(settings)
 }
 
-/**
- * Fill in API key fields by reading from the vault.
- * Used after loadSettings() to hydrate the in-memory settings object.
- */
+// A ref names a slot in this sender, not a version of its secret. The main
+// process resolves the current value on every use, including after rotation.
+// Keep only the most recent complete set. Never retain plaintext responses.
+const panelRefs = new WeakMap<NonNullable<Window['desktopPet']>, Record<string, string>>()
+
+async function readSettingsRefs(allSlots: string[]) {
+  const bridge = window.desktopPet!
+  const previous = panelRefs.get(bridge)
+  if (previous && Object.keys(previous).length === allSlots.length
+    && allSlots.every(slot => Object.hasOwn(previous, slot))) return previous
+
+  const values = await window.desktopPet!.vaultRetrieveMany(allSlots)
+  if (allSlots.every(slot => isVaultRefString(values[slot]))) {
+    panelRefs.set(bridge, Object.fromEntries(allSlots.map(slot => [slot, values[slot]])))
+  } else {
+    panelRefs.delete(bridge)
+  }
+  return values
+}
+
+/** Attach sender-bound vault references to a persisted settings snapshot. */
 export async function hydrateSettingsKeys(settings: AppSettings): Promise<AppSettings> {
   if (!(await canUseDesktopVault())) return settings
 
-  const slots = SETTINGS_KEY_FIELDS.map((f) => settingsSlot(f))
-  const profileSlots = collectProfileSlots(settings)
-  const allSlots = [...slots, ...profileSlots.map((s) => s.slot)]
-
-  if (allSlots.length === 0) return settings
-
-  const values = await window.desktopPet!.vaultRetrieveMany(allSlots)
+  const values = await readSettingsRefs([
+    ...SETTINGS_KEY_FIELDS.map(settingsSlot),
+    ...Object.keys(settings.textProviderProfiles).map(id => profileSlot('text', id)),
+    ...Object.keys(settings.speechInputProviderProfiles).map(id => profileSlot('speechInput', id)),
+    ...Object.keys(settings.speechOutputProviderProfiles).map(id => profileSlot('speechOutput', id)),
+  ])
   const hydrated = { ...settings }
 
   for (const field of SETTINGS_KEY_FIELDS) {
@@ -220,24 +236,6 @@ function collectProfileKeys(
       entries[profileSlot(category, providerId)] = profile.apiKey
     }
   }
-}
-
-function collectProfileSlots(settings: AppSettings) {
-  const slots: { slot: string; category: string; providerId: string }[] = []
-
-  for (const providerId of Object.keys(settings.textProviderProfiles)) {
-    slots.push({ slot: profileSlot('text', providerId), category: 'text', providerId })
-  }
-
-  for (const providerId of Object.keys(settings.speechInputProviderProfiles)) {
-    slots.push({ slot: profileSlot('speechInput', providerId), category: 'speechInput', providerId })
-  }
-
-  for (const providerId of Object.keys(settings.speechOutputProviderProfiles)) {
-    slots.push({ slot: profileSlot('speechOutput', providerId), category: 'speechOutput', providerId })
-  }
-
-  return slots
 }
 
 function hydrateProfileKeys(

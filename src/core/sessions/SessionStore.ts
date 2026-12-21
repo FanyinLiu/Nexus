@@ -1,4 +1,4 @@
-// In-memory conversation index used by /search and coreRuntime.
+// Session storage for coreRuntime. Live chat searches its own current snapshot.
 // Callers always receive clones; ids and timestamps come from CoreTime
 // so tests can freeze the clock without depending on Date.now().
 import type { CoreTime } from '../time.ts'
@@ -11,11 +11,6 @@ import type {
   SessionSearchOptions,
   StoredMessage,
 } from './types.ts'
-
-type MessageIndex = {
-  messageKey: string
-  tokens: Set<string>
-}
 
 const STOPWORDS = new Set([
   'the',
@@ -77,8 +72,6 @@ function normalizeMinScore(minScore: number | undefined): number {
 export class SessionStore {
   private readonly sessions = new Map<SessionId, SessionRecord>()
   private readonly messages = new Map<string, StoredMessage>()
-  private readonly invertedIndex = new Map<string, Set<string>>()
-  private readonly messageIndexes = new Map<string, MessageIndex>()
   private readonly time: CoreTime
 
   constructor(options?: { time?: CoreTime }) {
@@ -122,7 +115,6 @@ export class SessionStore {
     this.messages.set(key, stored)
     session.messageCount += 1
     session.updatedAt = this.time.now()
-    this.indexMessage(key, stored)
     return cloneStoredMessage(stored)
   }
 
@@ -142,69 +134,58 @@ export class SessionStore {
     if (!session) return
     for (let i = 0; i < session.messageCount; i += 1) {
       const key = composeKey(sessionId, i)
-      this.removeFromIndex(key)
       this.messages.delete(key)
     }
     this.sessions.delete(sessionId)
   }
 
   search(query: string, options: SessionSearchOptions = {}): SessionSearchHit[] {
-    const terms = tokenize(query)
-    if (terms.length === 0) return []
-    const scores = new Map<string, number>()
-    for (const term of terms) {
-      const postings = this.invertedIndex.get(term)
-      if (!postings) continue
-      for (const key of postings) {
-        if (options.sessionId && !key.startsWith(`${options.sessionId}:`)) continue
-        scores.set(key, (scores.get(key) ?? 0) + 1)
-      }
-    }
-
-    const minScore = normalizeMinScore(options.minScore)
-    const limit = normalizeSearchLimit(options.limit)
-    const hits: SessionSearchHit[] = []
-    for (const [key, score] of scores.entries()) {
-      if (score < minScore) continue
-      const message = this.messages.get(key)
-      if (!message) continue
-      hits.push({
-        sessionId: message.sessionId,
-        messageIndex: message.messageIndex,
-        snippet: buildSnippet(message.content, terms),
-        score,
-        role: message.role,
-        timestamp: message.timestamp,
-      })
-    }
-    hits.sort((a, b) => b.score - a.score || b.timestamp - a.timestamp)
-    return limit ? hits.slice(0, limit) : hits
+    return searchMessages(this.messages.values(), query, options)
   }
+}
 
-  private indexMessage(key: string, message: StoredMessage): void {
-    const tokens = new Set(tokenize(message.content))
+// Scan on demand so replaced or deleted messages cannot linger in a second
+// index. Preserve query-term order as the last tie breaker before input order.
+export function searchMessages(messages: Iterable<StoredMessage>, query: string, options: SessionSearchOptions = {}): SessionSearchHit[] {
+  const terms = tokenize(query)
+  if (!terms.length) return []
+  const position = new Map(terms.map((term, index) => [term, index]))
+  const minScore = normalizeMinScore(options.minScore)
+  const limit = normalizeSearchLimit(options.limit)
+  const best: Array<{ message: StoredMessage; score: number; first: number }> = []
+  const compare = (a: typeof best[number], b: typeof best[number]) =>
+    b.score - a.score || b.message.timestamp - a.message.timestamp || a.first - b.first
+  for (const message of messages) {
+    if (options.sessionId && message.sessionId !== options.sessionId) continue
+    const tokens = tokenSet(message.content)
+    let score = 0
+    let first = terms.length
     for (const token of tokens) {
-      let postings = this.invertedIndex.get(token)
-      if (!postings) {
-        postings = new Set()
-        this.invertedIndex.set(token, postings)
-      }
-      postings.add(key)
+      const index = position.get(token)
+      if (index === undefined) continue
+      first = Math.min(first, index)
+      score++
     }
-    this.messageIndexes.set(key, { messageKey: key, tokens })
-  }
-
-  private removeFromIndex(key: string): void {
-    const index = this.messageIndexes.get(key)
-    if (!index) return
-    for (const token of index.tokens) {
-      const postings = this.invertedIndex.get(token)
-      if (!postings) continue
-      postings.delete(key)
-      if (postings.size === 0) this.invertedIndex.delete(token)
+    if (score < minScore) continue
+    const hit = { message, score, first }
+    if (!limit || limit > 32) best.push(hit)
+    else {
+      let i = best.length
+      while (i && compare(hit, best[i - 1]) < 0) i--
+      if (i === limit) continue
+      best.splice(i, 0, hit)
+      if (best.length > limit) best.pop()
     }
-    this.messageIndexes.delete(key)
   }
+  if (!limit || limit > 32) best.sort(compare)
+  return best.slice(0, limit || undefined).map(({ message, score }) => ({
+    sessionId: message.sessionId,
+    messageIndex: message.messageIndex,
+    snippet: buildSnippet(message.content, terms),
+    score,
+    role: message.role,
+    timestamp: message.timestamp,
+  }))
 }
 
 function composeKey(sessionId: SessionId, messageIndex: number): string {
@@ -212,27 +193,22 @@ function composeKey(sessionId: SessionId, messageIndex: number): string {
 }
 
 export function tokenize(text: string): string[] {
-  const cleaned = text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
-    .trim()
-  if (!cleaned) return []
+  return Array.from(tokenSet(text))
+}
+
+function tokenSet(text: string) {
   const tokens = new Set<string>()
-  for (const word of cleaned.split(/\s+/)) {
-    if (!word || STOPWORDS.has(word)) continue
-    if (word.length === 1 && /[a-z]/i.test(word)) continue
+  for (const word of text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+    if (tokens.has(word) || STOPWORDS.has(word)) continue
+    if (word.length === 1 && /[a-z]/.test(word)) continue
     tokens.add(word)
-    if (containsCjk(word)) {
+    if (word.length > 1 && /\p{Script=Han}/u.test(word)) {
       for (const ch of word) {
         if (/\p{Script=Han}/u.test(ch)) tokens.add(ch)
       }
     }
   }
-  return Array.from(tokens)
-}
-
-function containsCjk(text: string): boolean {
-  return /\p{Script=Han}/u.test(text)
+  return tokens
 }
 
 function buildSnippet(text: string, terms: string[]): string {

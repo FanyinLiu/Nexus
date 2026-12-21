@@ -1,3 +1,4 @@
+import { searchMessages } from '../../core/sessions/SessionStore.ts'
 import { createId } from '../../lib'
 import { getCoreRuntime } from '../../lib/coreRuntime.ts'
 import { t } from '../../i18n/runtime.ts'
@@ -77,13 +78,21 @@ async function runNote(content: string): Promise<string> {
   return t('chat.slash.note.saved', { key: entry.key })
 }
 
-function runSearch(content: string): string {
+function* searchableMessages(messages: readonly ChatMessage[]) {
+  for (const [messageIndex, message] of messages.entries()) {
+    if (message.role !== 'user' && message.role !== 'assistant') continue
+    yield { sessionId: CONVERSATION_ID, messageIndex, role: message.role,
+      content: message.content, timestamp: Date.parse(message.createdAt) || Date.now() }
+  }
+}
+
+function runSearch(content: string, messages: readonly ChatMessage[]): string {
   const query = content.slice('/search'.length).trim()
   if (!query) {
     return t('chat.slash.search.usage')
   }
 
-  const hits = getCoreRuntime().sessionStore.search(query, { limit: 5 })
+  const hits = searchMessages(searchableMessages(messages), query, { limit: 5 })
   if (hits.length === 0) {
     return t('chat.slash.search.no_hits', { query })
   }
@@ -101,7 +110,7 @@ function runSearch(content: string): string {
     .join('\n')
 }
 
-export async function handleSlashCommand(content: string): Promise<SlashCommandResult> {
+export async function handleSlashCommand(content: string, messages: readonly ChatMessage[]): Promise<SlashCommandResult> {
   if (content === '/todo' || content.startsWith('/todo ')) {
     const rest = content.slice('/todo'.length).trim()
     return { handled: true, messages: buildTurn(content, runTodo(rest)) }
@@ -113,7 +122,7 @@ export async function handleSlashCommand(content: string): Promise<SlashCommandR
   }
 
   if (content === '/search' || content.startsWith('/search ')) {
-    return { handled: true, messages: buildTurn(content, runSearch(content)) }
+    return { handled: true, messages: buildTurn(content, runSearch(content, messages)) }
   }
 
   return { handled: false }

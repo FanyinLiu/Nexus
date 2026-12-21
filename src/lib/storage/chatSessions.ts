@@ -1,8 +1,11 @@
 import type { ChatMessage } from '../../types'
+import { createMutationLock } from '../mutationLock.ts'
+import { createLogger } from '../logger.ts'
 import { getRedactedLogErrorMessage } from '../logRedaction.ts'
 import {
   CHAT_SESSIONS_STORAGE_KEY,
   CHAT_STORAGE_KEY,
+  pendingWriteInput,
   readJson,
   writeJson,
   writeJsonDebounced,
@@ -20,17 +23,8 @@ export interface ChatSession {
 const MAX_SESSIONS = 30
 const MAX_MESSAGES_PER_SESSION = 500
 
-function capMessages(messages: ChatMessage[]): ChatMessage[] {
-  if (messages.length <= MAX_MESSAGES_PER_SESSION) return messages
-  return messages.slice(-MAX_MESSAGES_PER_SESSION)
-}
-
-function sortByActivityDesc(sessions: ChatSession[]): ChatSession[] {
-  return [...sessions].sort((a, b) => b.lastActiveAt - a.lastActiveAt)
-}
-
 function dropOldestBeyondCap(sessions: ChatSession[]): ChatSession[] {
-  const newestFirst = sortByActivityDesc(sessions)
+  const newestFirst = sessions.sort((a, b) => b.lastActiveAt - a.lastActiveAt)
   const seen = new Set<string>()
   const deduped: ChatSession[] = []
   for (const session of newestFirst) {
@@ -93,7 +87,7 @@ function normalizeChatSession(value: unknown, index: number): ChatSession | null
     startedAt,
     lastActiveAt,
     ...(title ? { title } : {}),
-    messages: capMessages(messages),
+    messages,
   }
 }
 
@@ -140,12 +134,62 @@ export function inferSessionTitle(messages: ChatMessage[]): string | undefined {
   return text.length > 60 ? `${text.slice(0, 60)}…` : text
 }
 
-export function loadChatSessions(): ChatSession[] {
+// A burst of streaming updates retains only the latest sanitized version
+// of each changed session. Resolve against shared storage at flush time.
+class SessionEdits extends Map<string, ChatSession | null> {
+  replacement?: ChatSession[]
+  legacy?: ChatSession | null
+
+  resolve() {
+    // A failed read must abort the merge, not replace the archive with one row.
+    const raw = this.replacement ? null : window.localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY)
+    const parsed: unknown = raw === null ? (this.legacy ? [this.legacy] : []) : JSON.parse(raw)
+    if (!Array.isArray(parsed)) throw new SyntaxError('Invalid chat archive')
+    const sessions = this.replacement ?? normalizeChatSessionsForStorage(parsed)
+    const next = sessions.filter(session => !this.has(session.id))
+    for (const session of this.values()) if (session) next.push(session)
+    return dropOldestBeyondCap(next)
+  }
+}
+
+const archiveBatch = {
+  lock: createMutationLock('nexus:chat:sessions:mutation'),
+  materialize: (edits: SessionEdits) => edits.resolve(),
+}
+
+function queueEdits(edits: SessionEdits, delay = 500) {
+  writeJsonDebounced(CHAT_SESSIONS_STORAGE_KEY, edits, delay, archiveBatch)
+}
+
+function readSessions(selectedId?: string): ChatSession[] {
+  const pending = pendingWriteInput(CHAT_SESSIONS_STORAGE_KEY)
+  if (pending instanceof SessionEdits) {
+    try {
+      const sessions = pending.resolve()
+      return structuredClone(selectedId === undefined ? sessions : sessions.filter(item => item.id === selectedId))
+    } catch (err) {
+      createLogger('storage.chatSessions').error('Pending read failed', { invalidJson: err instanceof SyntaxError })
+      return []
+    }
+  }
   const raw = readJson<unknown>(CHAT_SESSIONS_STORAGE_KEY, [])
+  // A bounded archive with explicit IDs cannot evict a selected row.
+  // Duplicate matches, recovered IDs and oversized imports need full ranking.
+  if (selectedId !== undefined && Array.isArray(raw) && raw.length <= MAX_SESSIONS
+    && raw.every(item => typeof item?.id === 'string' && item.id.trim())) {
+    const matches = raw.filter(item => item.id.trim() === selectedId)
+    if (!matches.length && raw.length) return []
+    if (matches.length === 1) {
+      const session = normalizeChatSession(matches[0], 0)
+      if (session) return [session]
+    }
+  }
   const stored = normalizeChatSessionsForStorage(raw)
   if (stored.length > 0) {
     if (JSON.stringify(stored) !== JSON.stringify(raw)) {
-      writeJson(CHAT_SESSIONS_STORAGE_KEY, stored)
+      // Re-read under the archive lock before rewriting a legacy record.
+      if (window.navigator?.locks) queueEdits(new SessionEdits(), 0)
+      else writeJson(CHAT_SESSIONS_STORAGE_KEY, stored)
     }
     return stored
   }
@@ -159,24 +203,48 @@ export function loadChatSessions(): ChatSession[] {
   const migrated = migrateLegacyFlatChat()
   if (!migrated) return []
   const seeded = [migrated]
-  writeJsonDebounced(CHAT_SESSIONS_STORAGE_KEY, seeded, 0)
+  const edits = new SessionEdits()
+  edits.legacy = structuredClone(migrated)
+  queueEdits(edits, 0)
   return seeded
 }
 
+export function loadChatSessions(): ChatSession[] {
+  return readSessions()
+}
+
 export function saveChatSessions(sessions: ChatSession[]): void {
-  writeJsonDebounced(CHAT_SESSIONS_STORAGE_KEY, normalizeChatSessionsForStorage(sessions))
+  const edits = new SessionEdits()
+  edits.replacement = normalizeChatSessionsForStorage(sessions)
+  queueEdits(edits)
 }
 
 export function getChatSession(id: string): ChatSession | null {
-  return loadChatSessions().find((session) => session.id === id) ?? null
+  return readSessions(id).find((session) => session.id === id) ?? null
+}
+
+function editSession(id: string, session: ChatSession | null) {
+  const pending = pendingWriteInput(CHAT_SESSIONS_STORAGE_KEY)
+  const edits = pending instanceof SessionEdits ? pending : new SessionEdits()
+  if (!pending && window.localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY) === null) {
+    edits.legacy = migrateLegacyFlatChat()
+  }
+  edits.delete(id)
+  edits.set(id, session)
+  if (session && edits.size > MAX_SESSIONS) {
+    // Keep removal markers for evicted IDs without holding their messages.
+    const changes = [...edits.values()].filter((item): item is ChatSession => item !== null)
+    changes.sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+    for (const item of changes.slice(MAX_SESSIONS)) edits.set(item.id, null)
+  }
+  queueEdits(edits)
 }
 
 export function upsertChatSession(session: ChatSession): void {
-  const existing = loadChatSessions().filter((s) => s.id !== session.id)
-  saveChatSessions([...existing, session])
+  const normalized = normalizeChatSession(session, 0)
+  if (normalized) editSession(normalized.id, normalized)
 }
 
 export function removeChatSession(id: string): void {
-  const remaining = loadChatSessions().filter((session) => session.id !== id)
-  saveChatSessions(remaining)
+  editSession(id, null)
 }

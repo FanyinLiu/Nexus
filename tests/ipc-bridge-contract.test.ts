@@ -286,6 +286,7 @@ test('panel preload model setup methods use only their classified channels', asy
     'window:claim-model-setup-reminder',
   ])
   assert.deepEqual([...subscribedChannels.keys()], [
+    'window:canvas-visible',
     'window:first-use-panel-retire-check',
     'models:setup-requested',
   ])

@@ -13,8 +13,11 @@
 
 import type { AppSettings, ChatMessage, ChatMessageContent, UiLanguage } from '../../types'
 import { estimateModelContextWindowTokens } from '../../lib/modelCapabilities.ts'
+import { compactionCache } from './compactionCache.ts'
 import { getChatPromptStrings } from './prompts/index.ts'
 import { estimateTokensFromMessages } from './tokenEstimate.ts'
+
+export { clearCompactionCache } from './compactionCache.ts'
 
 // ── Token estimation ──
 
@@ -272,13 +275,6 @@ export function formatCompactionContext(summary: string, uiLanguage?: UiLanguage
 
 // ── LLM summary cache ──
 
-let _cachedSummary: { hash: string; summary: string } | null = null
-
-function hashOlderText(text: string): string {
-  // Simple hash for cache invalidation — first 80 + last 80 chars + length
-  return `${text.length}:${text.slice(0, 80)}:${text.slice(-80)}`
-}
-
 /**
  * Summarize older conversation text using the LLM.
  * Results are cached until the older text changes (new messages compacted).
@@ -298,12 +294,6 @@ export async function summarizeOlderMessages(
   settings: AppSettings,
   speakers?: CompactionSpeakerNames,
 ): Promise<string> {
-  const key = hashOlderText(olderText)
-
-  if (_cachedSummary?.hash === key) {
-    return _cachedSummary.summary
-  }
-
   if (!settings?.apiBaseUrl || !settings.model) {
     // Nothing to call — caller will get the raw text back. Don't even
     // attempt the IPC (and don't log the empty-baseUrl crash).
@@ -311,6 +301,10 @@ export async function summarizeOlderMessages(
   }
 
   try {
+    const cache = compactionCache
+    const digest = await globalThis.crypto?.subtle?.digest('SHA-256', new TextEncoder().encode(olderText))
+    const key = digest && String.fromCharCode(...new Uint8Array(digest))
+    if (key && cache.hash === key && cache.summary) return cache.summary
     const names = speakerLabels({
       userName: speakers?.userName ?? settings.userName,
       companionName: speakers?.companionName ?? settings.companionName,
@@ -331,7 +325,10 @@ export async function summarizeOlderMessages(
     })
 
     if (response?.content) {
-      _cachedSummary = { hash: key, summary: response.content }
+      if (key) {
+        cache.hash = key
+        cache.summary = response.content
+      }
       return response.content
     }
   } catch {
@@ -339,10 +336,6 @@ export async function summarizeOlderMessages(
   }
 
   return olderText
-}
-
-export function clearCompactionCache() {
-  _cachedSummary = null
 }
 
 // ── Budget configuration ──

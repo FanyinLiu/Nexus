@@ -150,7 +150,7 @@ export function createSendMessageHandler(dependencies: SendMessageDependencies) 
     }
 
     try {
-      const slashResult = await handleSlashCommand(content)
+      const slashResult = await handleSlashCommand(content, messagesRef.current)
       if (slashResult.handled) {
         if (slashResult.messages) {
           setMessages((prev) => [...prev, ...slashResult.messages!])

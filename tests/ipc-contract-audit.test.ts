@@ -30,7 +30,7 @@ test('IPC contract audit inventories the current preload and main handler surfac
   assert.equal(summary.errors, 0)
   assert.equal(report.counts.preloadInvokeChannels, 167)
   assert.equal(report.counts.mainHandlerChannels, 214)
-  assert.equal(report.counts.preloadSubscriptionChannels, 28)
+  assert.equal(report.counts.preloadSubscriptionChannels, 29)
   assert.equal(report.errors.missingHandlers.length, 0)
   assert.equal(report.errors.duplicateHandlers.length, 0)
   assert.equal(report.errors.missingTrustedSender.length, 0)
@@ -39,7 +39,7 @@ test('IPC contract audit inventories the current preload and main handler surfac
 
   const localDataChatSessionsRead = findChannel(report, 'local-data:chat-sessions-read')
   assert.equal(localDataChatSessionsRead?.riskLevel, 'low')
-  assert.equal(localDataChatSessionsRead?.rendererPayload, false)
+  assert.equal(localDataChatSessionsRead?.rendererPayload, true)
   assert.equal(localDataChatSessionsRead?.channelCapability, 'panel')
   assert.equal(localDataChatSessionsRead?.trustedSender, true)
 
@@ -388,7 +388,6 @@ test('IPC contract audit pins payload validation and renderer payload for every 
     'inbox:list',
     'kws:stop',
     'local-data:chat-migration-status',
-    'local-data:chat-sessions-read',
     'local-data:companion-migration-status',
     'local-data:companion-read',
     'local-data:memory-migration-status',
@@ -481,6 +480,7 @@ test('IPC contract audit pins payload validation and renderer payload for every 
   ]
 
   const expectedSchemaChannels = [
+    'local-data:chat-sessions-read',
     'app:set-launch-on-startup',
     'audio:list-voices',
     'audio:synthesize',

@@ -404,6 +404,7 @@ declare global {
     desktopPet?: {
       updatePetWindowState: (state: Partial<PetWindowState>) => Promise<PetWindowState>
       getPetWindowState: () => Promise<PetWindowState>
+      subscribeCanvasVisibility?: (listener: (visible: boolean) => void) => () => void
       subscribePetWindowState: (listener: (state: PetWindowState) => void) => () => void
       dragBy: DesktopPetGeneratedBridge['dragBy']
       openPanel: DesktopPetGeneratedBridge['openPanel']
@@ -457,7 +458,8 @@ declare global {
       completeChatStream: (
         payload: ChatCompletionRequest,
         onDelta: (delta: string, done: boolean) => void,
-      ) => Promise<ChatCompletionResponse> & { abort: () => Promise<void> }
+      ) => Promise<ChatCompletionResponse>
+      abortChat: (requestId: string) => Promise<void>
       testChatConnection: (payload: {
         providerId?: string
         baseUrl: string
@@ -551,7 +553,12 @@ declare global {
       }) => Promise<MediaPermissionStatusSnapshot>
       voiceRuntimeSync: DesktopPetGeneratedBridge['voiceRuntimeSync']
       localDataMirrorOnboarding: (payload?: { state?: LocalDataOnboardingMirrorState }) => Promise<LocalDataOnboardingMirrorResult>
-      localDataReadChatSessions: () => Promise<LocalDataChatSessionsReadResult>
+      localDataReadChatSessions: {
+        (): Promise<LocalDataChatSessionsReadResult>
+        (expandedId: string | null): Promise<Omit<LocalDataChatSessionsReadResult, 'sessions'> & {
+          sessions: import('../shared/chatHistoryView.js').ChatHistoryView[]
+        }>
+      }
       localDataMirrorChatSession: (payload: {
         confirmed: boolean
         session: LocalDataChatMigrationSession
@@ -584,13 +591,7 @@ declare global {
       pluginList: () => Promise<PluginStatus[]>
 
       // Memory Vector Store
-      memoryVectorIndexBatch: (payload: Array<{
-        id: string
-        content: string
-        embedding: number[]
-        layer?: string
-        model?: string
-      }>) => Promise<{ ok: boolean; count: number }>
+      memoryVectorIndexBatch: DesktopPetGeneratedBridge['memoryVectorIndexBatch']
       memoryVectorSearch: (payload: {
         queryEmbedding: number[]
         limit?: number
@@ -650,12 +651,13 @@ declare global {
 
       // Long-term memory file store
       memoryLongTermLoad: () => Promise<{
+        revision?: number
         exists: boolean
         memories: unknown[]
         corrupt?: boolean
         backupPath?: string | null
       }>
-      memoryLongTermSave: (payload: { memories: unknown[] }) => Promise<{ ok: boolean; count: number }>
+      memoryLongTermSave: (payload: { memories: unknown[]; restoreIds?: string[]; expectedRevision?: number }) => Promise<{ ok: boolean; count: number; revision?: number }>
       memoryLongTermClear: DesktopPetGeneratedBridge['memoryLongTermClear']
       /** Session-level localStorage clear used by the memory reset procedure. */
       memoryResetLocalStorage: DesktopPetGeneratedBridge['memoryResetLocalStorage']

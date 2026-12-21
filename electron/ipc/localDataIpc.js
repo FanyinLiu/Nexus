@@ -224,7 +224,16 @@ export function register() {
     return getChatLocalDataMigrationStatus()
   })
 
-  ipcMain.handle('local-data:chat-sessions-read', async (event) => {
+  /** @param {unknown} value */
+  function validateHistorySelectionPayload(value) {
+    if (value === undefined || value === null) return value
+    if (typeof value !== 'string' || !value.trim() || value.length > 256) {
+      throw new TypeError('Invalid chat session selection')
+    }
+    return value
+  }
+
+  ipcMain.handle('local-data:chat-sessions-read', async (event, selection) => {
     requireTrustedSender(event)
     if (!chatMigrationIpcEnabled()) {
       return {
@@ -241,7 +250,7 @@ export function register() {
         errorMessage: 'Chat migration IPC is disabled.',
       }
     }
-    return readChatLocalDataSessions()
+    return readChatLocalDataSessions({ expandedId: validateHistorySelectionPayload(selection) })
   })
 
   ipcMain.handle('local-data:chat-session-mirror', async (event, payload) => {

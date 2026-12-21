@@ -117,6 +117,7 @@ export async function executeChatRequestWithFailover(
   memoryContext: MemoryRecallContext,
   options: AssistantReplyRequestOptions,
   execute: (payload: ChatCompletionRequest) => Promise<ChatCompletionResponse>,
+  signal?: AbortSignal,
 ) {
   if (!settings.apiBaseUrl || !settings.model) {
     throw new Error(t('chat.failover.no_api_base'))
@@ -145,10 +146,12 @@ export async function executeChatRequestWithFailover(
 
   const result = await executeWithFailover<ChatCandidatePayload, ChatCompletionResponse>({
     domain: 'chat',
+    signal,
     candidates,
     failoverEnabled: settings.chatFailoverEnabled || candidates.length > 1,
     execute: async (candidate) => {
       const payload = await buildChatRequestPayload(candidate.payload.settings, history, memoryContext, options)
+      signal?.throwIfAborted()
       capturedPayload = payload
       return execute(payload)
     },

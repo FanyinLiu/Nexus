@@ -50,7 +50,17 @@ function isPanelView() {
 
 const panelView = isPanelView()
 
+// A lazy canvas can mount after the initial visibility event.
+let canvasVisible = true
+ipcRenderer.on('window:canvas-visible', (_event, visible) => { canvasVisible = visible === true })
+
 contextBridge.exposeInMainWorld('desktopPet', {
+  subscribeCanvasVisibility: /** @param {IpcListener<boolean>} listener */ (listener) => {
+    listener(canvasVisible)
+    const handler = () => listener(canvasVisible)
+    ipcRenderer.on('window:canvas-visible', handler)
+    return () => ipcRenderer.removeListener('window:canvas-visible', handler)
+  },
   updatePetWindowState: /** @param {unknown} state */ (state) => ipcRenderer.invoke('pet-window:update-state', state),
   getPetWindowState: () => ipcRenderer.invoke('pet-window:get-state'),
   subscribePetWindowState: /** @param {IpcListener} listener */ (listener) => {
@@ -160,14 +170,9 @@ contextBridge.exposeInMainWorld('desktopPet', {
    * @param {Record<string, unknown>} payload
    * @param {ChatStreamDeltaHandler} onDelta
    */ (payload, onDelta) => {
-    // L6: cryptographically random ID instead of Date.now+Math.random.
-    // Math.random collisions are astronomically unlikely but not impossible
-    // when two streams open in the same ms — randomUUID gives us 122 bits
-    // of entropy with no realistic collision risk. Falls back to the old
-    // pattern if randomUUID isn't available (very old runtimes).
-    const requestId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
-      ? crypto.randomUUID()
-      : Date.now().toString(36) + Math.random().toString(36).slice(2)
+    const requestId = typeof payload.requestId === 'string' && payload.requestId.trim()
+      ? payload.requestId.trim()
+      : crypto.randomUUID()
     /** @type {IpcEventHandler<ChatStreamDelta>} */
     const handler = (_event, data) => {
       if (data.requestId === requestId) {
@@ -179,13 +184,12 @@ contextBridge.exposeInMainWorld('desktopPet', {
       }
     }
     ipcRenderer.on('chat:stream-delta', handler)
-    const streamPromise = ipcRenderer.invoke('chat:complete-stream', { ...payload, requestId }).finally(() => {
+    return ipcRenderer.invoke('chat:complete-stream', { ...payload, requestId }).finally(() => {
       ipcRenderer.removeListener('chat:stream-delta', handler)
     })
-    return Object.assign(streamPromise, {
-      abort: () => ipcRenderer.invoke('chat:abort-stream', { requestId }),
-    })
   },
+  // contextBridge proxies promises without custom properties such as .abort.
+  abortChat: /** @param {string} requestId */ (requestId) => ipcRenderer.invoke('chat:abort-stream', { requestId }),
   testChatConnection: /** @param {unknown} payload */ (payload) => ipcRenderer.invoke('chat:test-connection', payload),
   testServiceConnection: /** @param {unknown} payload */ (payload) => ipcRenderer.invoke('service:test-connection', payload),
   inspectIntegrations: /** @param {unknown} payload */ (payload) => ipcRenderer.invoke('integrations:inspect', payload),
@@ -331,7 +335,7 @@ contextBridge.exposeInMainWorld('desktopPet', {
 
   // Main-process local data foundation. Renderer storage remains authoritative in M4.
   localDataMirrorOnboarding: /** @param {unknown} payload */ (payload) => ipcRenderer.invoke('local-data:mirror-onboarding', payload),
-  localDataReadChatSessions: () => ipcRenderer.invoke('local-data:chat-sessions-read'),
+  localDataReadChatSessions: /** @param {string | null} [expandedId] */ (expandedId) => ipcRenderer.invoke('local-data:chat-sessions-read', expandedId),
   localDataMirrorChatSession: /** @param {unknown} payload */ (payload) => ipcRenderer.invoke('local-data:chat-session-mirror', payload),
   localDataMemoryMigrationStatus: () => ipcRenderer.invoke('local-data:memory-migration-status'),
   localDataReadMemory: () => ipcRenderer.invoke('local-data:memory-read'),

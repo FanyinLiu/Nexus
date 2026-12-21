@@ -1,4 +1,4 @@
-import { parseAssistantPerformanceContent } from '../../features/pet/performance.ts'
+import { assistantDisplayText } from '../../features/pet/performance.ts'
 import { humanizeIfSpeechIpcError, humanizeVoiceError } from '../../lib/humanizeError.ts'
 import type { ChatMessage } from '../../types/index.ts'
 
@@ -34,7 +34,7 @@ export function sanitizeLoadedMessages(messages: ChatMessage[]) {
       return [message]
     }
 
-    const cleanedContent = parseAssistantPerformanceContent(message.content).displayContent
+    const cleanedContent = assistantDisplayText(message.content)
     if (!cleanedContent) {
       return []
     }

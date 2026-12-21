@@ -11,7 +11,8 @@ import { petMoodForAssistantReply, userMoodReadToEmotionSignal, userMoodReadToVA
 import { recordFirstConversationTelemetry } from '../../../features/onboarding/firstConversationTelemetry.ts'
 import { PUBLIC_GESTURE_NAMES } from '../../../features/pet/models.ts'
 import {
-  extractPerformanceTags,
+  extractReplyTags,
+  type PetPerformancePlan,
   parseAssistantPerformanceContent,
 } from '../../../features/pet/performance.ts'
 import {
@@ -26,10 +27,8 @@ import { voiceEmotionCueFromTag } from '../../../features/voice/voiceEmotion.ts'
 import type { HeardSpeechSnapshot } from '../../../features/voice/heardSpeech.ts'
 import { isInterruptedError } from '../../../features/voice/interruptedError.ts'
 import { shorten } from '../../../lib/common.ts'
-import { humanizeError } from '../../../lib/humanizeError.ts'
-import { warnRedacted } from '../../../lib/logger.ts'
 import { createId } from '../../../lib/index.ts'
-import { emitPetNotify } from '../../../lib/petNotifyBus.ts'
+import { emitPetNotify, MAX_REPLY_CUES } from '../../../lib/petNotifyBus.ts'
 import { t } from '../../../i18n/runtime.ts'
 import type {
   AppSettings,
@@ -128,20 +127,16 @@ export async function postProcessAssistantReply(
     response.response.content,
     currentSettings.chatOutputTransforms,
   )
-  // Inline [expr|motion|tts:name] overrides — ephemeral per-reply cues.
-  // Tags are stripped here so they never leak into displayContent /
-  // spokenContent, and the collected cues get queued alongside whatever
-  // the stage-direction parser emits (see queuePetPerformanceCue below).
-  // tts cues are parsed but discarded until an emotion-aware TTS adapter
-  // lands.
+  const animations: PetPerformancePlan[] = []
   const {
     content: rawAssistantText,
-    exprCues: inlineExpressionOverrideCues,
-    motionCues: inlineMotionCues,
     ttsCues: inlineTtsCues,
     recallCues: inlineRecallCues,
     moodCues: inlineMoodCues,
-  } = extractPerformanceTags(transformedAssistantText)
+  } = extractReplyTags(transformedAssistantText, cue => {
+    if (animations.length >= MAX_REPLY_CUES) return
+    if (!cue.gestureName || PUBLIC_GESTURE_NAMES.some(name => name === cue.gestureName)) animations.push(cue)
+  })
   // The first `[tts:…]` cue colours direct-speech playback (the streaming path
   // already captured cues inline before the tags were scrubbed). Without this
   // the cue would be parsed and thrown away again. With no explicit tag, the
@@ -177,15 +172,6 @@ export async function postProcessAssistantReply(
     }
   }
   const filteredAssistantText = toneCheck?.text ?? rawAssistantText
-  const GESTURE_CUE_DURATION_MS = 1_600
-  const PUBLIC_GESTURE_SET = new Set<string>(PUBLIC_GESTURE_NAMES)
-  const inlineGestureCues = inlineMotionCues
-    .filter((motion) => PUBLIC_GESTURE_SET.has(motion.gestureName))
-    .map((motion) => ({
-      gestureName: motion.gestureName,
-      durationMs: GESTURE_CUE_DURATION_MS,
-      stageDirection: motion.stageDirection,
-    }))
   // The LLM used [recall:<id>] — drop those memories from the callback
   // queue so the next dream cycle doesn't re-suggest them, and bump
   // their lastRecalledAt so the recency cooldown applies.
@@ -541,131 +527,8 @@ export async function postProcessAssistantReply(
   }
   emitPetNotify({
     type: 'performance_cue_queue',
-    cues: [
-      ...assistantPerformance.cues,
-      ...inlineExpressionOverrideCues,
-      ...inlineGestureCues,
-    ],
+    cues: assistantPerformance.cues.concat(animations).slice(0, MAX_REPLY_CUES),
   })
 
   return true
-}
-
-/**
- * Failure path of the assistant turn (the original runner's catch block).
- * Stale-turn errors are swallowed silently; current-turn errors surface a
- * humanized message on every user-facing surface while the raw provider text
- * stays on diagnostic surfaces.
- */
-export function handleAssistantTurnFailure(
-  dependencies: AssistantReplyRunnerDependencies,
-  options: AssistantReplyRunnerOptions,
-  turnState: AssistantTurnState,
-  caught: unknown,
-): boolean {
-  const {
-    content,
-    source,
-    fromVoice,
-    traceLabel,
-    shouldResumeContinuousVoice,
-    isLatestTurn,
-  } = options
-  const streamingTtsControllerHolder = turnState.streamingTtsControllerHolder
-
-  if (!isLatestTurn()) {
-    // A user cancellation invalidates the turn before aborting transport.
-    // Stop any already-created TTS controller too, but never surface the
-    // transport error or append an assistant failure message for a stale turn.
-    if (streamingTtsControllerHolder) {
-      void streamingTtsControllerHolder.waitForCompletion().catch(() => undefined)
-      try { streamingTtsControllerHolder.abort() } catch (abortError) {
-        console.warn('[assistantReply] stale streaming TTS abort failed', abortError)
-      }
-    }
-    return false
-  }
-
-  if (isInterruptedError(caught)) {
-    // Barge-in reached the runner as a rejection. It is a clean stop: no
-    // error bubble, no tts:error, no voice recovery copy.
-    if (streamingTtsControllerHolder) {
-      try { streamingTtsControllerHolder.abort() } catch { /* already torn down */ }
-    }
-    return false
-  }
-
-  // errorMessage = raw provider/runtime text, kept for diagnostic surfaces
-  // (logs, voice trace, bus abort reason). friendlyMessage = the same error
-  // mapped to localized, actionable companion copy with secrets redacted —
-  // used for everything the end user actually reads. Mid-chat 404/429/5xx/
-  // ECONNREFUSED previously surfaced the raw provider string here.
-  const errorMessage = caught instanceof Error ? caught.message : t('chat.assistant.send_failed_fallback')
-  try {
-    // She noticed something went wrong — error_occurred emotion signal.
-    dependencies.ctx.onAssistantReplyFailed?.()
-  } catch {
-    // never mask the original failure
-  }
-  const friendlyMessage = humanizeError(caught, 'chat')
-  // The bubble and system message are fixed sentences now; the redacted
-  // original stays in the log for diagnostics only.
-  warnRedacted('[assistantReply] reply failed:', errorMessage)
-  logVoiceEvent('assistant reply failed', {
-    source,
-    errorPresent: Boolean(errorMessage),
-  })
-  // Streaming controller would otherwise sit in `finishRequested=false`
-  // forever — its onEnd never fires, the upstream voiceSessionMachine
-  // never sees `tts:completed`, and SPEAKING wedges. Calling finish()
-  // here triggers the early-return settle path with onEnd(), which
-  // emits tts:completed and unwedges voiceState.
-  if (streamingTtsControllerHolder) {
-    try { streamingTtsControllerHolder.finish() } catch (finishErr) {
-      console.warn('[assistantReply] streaming TTS finish() during error handler failed', finishErr)
-    }
-  }
-  emitPetNotify({ type: 'mood', mood: 'confused' })
-  dependencies.presentPetDialogBubble(
-    {
-      content: t('chat.assistant.failure_bubble'),
-      streaming: false,
-    },
-    { autoHideMs: 9_000 },
-  )
-
-  if (fromVoice) {
-    dependencies.ctx.updateVoicePipeline('reply_failed', t('chat.assistant.voice_send_failed_status', { preview: shorten(friendlyMessage, 40) }), content)
-    dependencies.ctx.appendVoiceTrace(t('chat.assistant.voice_request_failed_label'), `#${traceLabel} ${shorten(errorMessage, 48)}`, 'error')
-    dependencies.appendSystemMessage(
-      t('chat.assistant.voice_send_failed_system'),
-      'error',
-    )
-  }
-
-  dependencies.setError(fromVoice ? t('chat.assistant.voice_send_failed_summary') : friendlyMessage)
-  // Bus drives voiceState → 'idle'
-  dependencies.ctx.busEmit({
-    type: 'session:aborted',
-    reason: 'session_aborted',
-    abortReason: errorMessage,
-  })
-  if (shouldResumeContinuousVoice) {
-    dependencies.ctx.clearPendingVoiceRestart()
-    dependencies.ctx.resetNoSpeechRestartCount()
-    emitPetNotify({ type: 'status', text: t('chat.assistant.voice_paused_pet_status'), duration: 3200 })
-    // Longer delay so the user has time to read the error bubble before
-    // the mic re-opens — otherwise the no-speech toast stacks on top of
-    // the error and it looks like the UI is thrashing.
-    dependencies.ctx.busEmit({
-      type: 'voice:restart_requested',
-      restartReason: 'error_recovery',
-      force: true,
-      delayMs: 3200,
-    })
-  } else if (fromVoice) {
-    emitPetNotify({ type: 'status', text: t('chat.assistant.voice_retry_pet_status'), duration: 3200 })
-  }
-  window.setTimeout(() => emitPetNotify({ type: 'mood', mood: 'idle' }), 2600)
-  return false
 }

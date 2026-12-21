@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { setTimeout as delayRetry } from 'node:timers/promises'
 import { net } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { NET_IPC_ERROR_CODES } from '../shared/netErrorCodes.js'
@@ -74,14 +75,7 @@ export async function performNetworkRequest(url, options = {}) {
   } = options
 
   const abortController = new AbortController()
-  const requestSignal = abortController.signal
-  if (signal) {
-    if (signal.aborted) {
-      abortController.abort()
-    } else {
-      signal.addEventListener('abort', () => abortController.abort(), { once: true })
-    }
-  }
+  const requestSignal = signal ? AbortSignal.any([signal, abortController.signal]) : abortController.signal
 
   // Validate one hop's URL against the SSRF guard, then fetch it. Strict by
   // default for tools, provider-returned download URLs, and other main-process
@@ -220,9 +214,7 @@ export async function readResponseBufferWithLimit(response, options = {}) {
  *
  * Observers:
  *  - onAttempt({ attempt }) fires at the top of every attempt, first one
- *    included. Pairing guarantee: after every onRetry exactly one onAttempt
- *    fires before any terminal outcome (return/throw) reaches the caller, so
- *    a "waiting for retry" state can always be cleared against it.
+ *    included. Cancellation during backoff skips the next attempt.
  *  - onRetry({ attempt, reason, url, error? }) fires only when a retryable
  *    failure will actually be followed by another attempt, before the
  *    backoff sleep.
@@ -241,6 +233,7 @@ export async function performNetworkRequestWithRetry(url, options = {}) {
   // The loop is bounded by maxAttempts; we either return a final response or
   // throw the final error below.
   while (true) {
+    requestOptions.signal?.throwIfAborted()
     attempt += 1
     const isFinalAttempt = attempt >= maxAttempts
     onAttempt?.({ attempt })
@@ -261,6 +254,7 @@ export async function performNetworkRequestWithRetry(url, options = {}) {
       // Drain the body so the socket can be reused on retry — some runtimes
       // keep the connection half-open until the body is consumed.
       await response.text().catch(() => undefined)
+      requestOptions.signal?.throwIfAborted()
       onRetry?.({ attempt, reason: `http_${status}`, url })
     } catch (error) {
       // AbortError from the caller's signal (user cancel, teardown) should
@@ -277,7 +271,7 @@ export async function performNetworkRequestWithRetry(url, options = {}) {
     const exponent = Math.min(attempt - 1, 6)
     const delay = Math.min(baseBackoffMs * 2 ** exponent, maxBackoffMs)
     const jitter = Math.floor(Math.random() * 100)
-    await new Promise((resolve) => setTimeout(resolve, delay + jitter))
+    await delayRetry(delay + jitter, undefined, { signal: requestOptions.signal })
   }
 }
 

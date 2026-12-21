@@ -84,7 +84,7 @@ export function createCoreRuntime(options: CoreRuntimeOptions = {}): CoreRuntime
   const loadBudget = options.loadBudgetConfig ?? loadBudgetConfig
   const loadCosts = options.loadCostEntries ?? loadCostEntries
   const persistAuth = options.persistAuthSnapshot ?? persistAuthProfileSnapshot
-  const persistCosts = options.persistCostEntries ?? persistCostEntries
+  const persistCosts = options.persistCostEntries
   const persistBudgetCfg = options.persistBudgetConfig ?? persistBudgetConfig
 
   const pricing = new UsagePricingTable()
@@ -105,7 +105,8 @@ export function createCoreRuntime(options: CoreRuntimeOptions = {}): CoreRuntime
     persistAuth(authStore.snapshot())
   }
   const persistBudget = () => {
-    persistCosts(costTracker.listEntries())
+    if (persistCosts) persistCosts(costTracker.listEntries())
+    else persistCostEntries(costTracker)
   }
   const refreshBudgetConfig = (config: BudgetConfig) => {
     costTracker.setConfig(config)

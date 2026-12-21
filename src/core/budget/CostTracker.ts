@@ -107,9 +107,14 @@ function normalizeCostEntry(value: unknown): CostEntry | null {
   }
 }
 
-export function normalizeCostEntries(value: unknown): CostEntry[] {
+export function normalizeCostEntries(value: unknown, limit = Infinity): CostEntry[] {
   if (!Array.isArray(value)) return []
-  return value.map(normalizeCostEntry).filter((entry): entry is CostEntry => Boolean(entry))
+  const entries: CostEntry[] = []
+  for (let i = value.length - 1; i >= 0 && entries.length < limit; i--) {
+    const entry = normalizeCostEntry(value[i])
+    if (entry) entries.push(entry)
+  }
+  return entries.reverse()
 }
 
 export class CostTracker {
@@ -226,6 +231,14 @@ export class CostTracker {
     }
   }
 
+  get entryCount(): number {
+    return this.entries.length
+  }
+
+  normalizedSnapshot(limit: number): CostEntry[] {
+    return normalizeCostEntries(this.entries, limit)
+  }
+
   listEntries(): CostEntry[] {
     return this.entries.map(cloneEntry)
   }
@@ -236,7 +249,7 @@ export class CostTracker {
 
   restore(entries: CostEntry[]): void {
     this.entries.length = 0
-    this.entries.push(...normalizeCostEntries(entries).map(cloneEntry))
+    for (const entry of normalizeCostEntries(entries)) this.entries.push(entry)
   }
 
   private sumCostInRange(startMs: number, endMs: number): number {

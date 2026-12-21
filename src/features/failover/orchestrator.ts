@@ -32,6 +32,7 @@ export type ExecuteWithFailoverOptions<T, R> = {
   domain: FailoverDomain
   candidates: FailoverCandidate<T>[]
   execute: (candidate: FailoverCandidate<T>, isPrimary: boolean) => Promise<R>
+  signal?: AbortSignal
   failoverEnabled: boolean
   onEvent?: (event: FailoverEvent) => void
   formatError?: (candidateId: string, error: Error) => string
@@ -42,10 +43,11 @@ export type ExecuteWithFailoverOptions<T, R> = {
 export async function executeWithFailover<T, R>(
   options: ExecuteWithFailoverOptions<T, R>,
 ): Promise<FailoverResult<R>> {
-  const { domain, candidates, execute, failoverEnabled, onEvent } = options
+  const { domain, candidates, execute, failoverEnabled, onEvent, signal } = options
   const errors: string[] = []
 
   for (let index = 0; index < candidates.length; index += 1) {
+    signal?.throwIfAborted()
     const candidate = candidates[index]
     const isPrimary = index === 0
     const failoverKey = buildFailoverKey(domain, candidate.id, candidate.identity)
@@ -59,10 +61,13 @@ export async function executeWithFailover<T, R>(
 
     try {
       const result = await execute(candidate, isPrimary)
+      signal?.throwIfAborted()
       recordFailoverSuccess(failoverKey)
       onEvent?.({ type: 'success', candidateId: candidate.id, isPrimary })
       return { result, candidateId: candidate.id, usedFallback: !isPrimary }
     } catch (error) {
+      // Cancellation must not penalize provider health or rotate credentials.
+      signal?.throwIfAborted()
       const message = error instanceof Error ? error.message : String(error ?? '')
       const eligible = isFailoverEligibleError(error)
 

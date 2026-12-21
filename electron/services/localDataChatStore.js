@@ -3,6 +3,7 @@
  * Chat-domain local-data operations (migration, compare, runtime mirror).
  * Extracted from localDataStore so the SQLite foundation stays separate.
  */
+import { chatHistoryView } from '../../shared/chatHistoryView.js'
 import {
   CHAT_MIGRATION_PACKAGE_SCHEMA_VERSION,
   chatComparisonIssueCodes,
@@ -374,27 +375,36 @@ export async function readChatLocalDataSessions(options = {}) {
     ensureSqliteTables(db)
 
     const state = readSqliteState(db)
-    const rows = db.prepare(`
-      SELECT payload_json AS payloadJson
-      FROM local_data_records
-      WHERE domain_id = ?
-      ORDER BY updated_at DESC, rowid DESC
-    `).all(LOCAL_DATA_CHAT_SESSIONS_DOMAIN_ID)
+    const domain = LOCAL_DATA_CHAT_SESSIONS_DOMAIN_ID
+    const { expandedId } = options
+    const select = 'SELECT payload_json AS payloadJson FROM local_data_records WHERE domain_id = ?'
+    const rows = typeof expandedId === 'string'
+      ? db.prepare(`${select} AND record_id = ?`).iterate(domain, expandedId)
+      : db.prepare(`${select} ORDER BY updated_at DESC, rowid DESC`).iterate(domain)
     const sessions = []
     let malformedRecordCount = 0
 
-    rows.forEach((row, index) => {
+    let recordCount = 0
+    let messageCount = 0
+    for (const row of rows) {
+      const index = recordCount++
       const payload = safeParseJsonObject(row.payloadJson)
       if (!payload) {
         malformedRecordCount += 1
-        return
+        continue
       }
       try {
-        sessions.push(normalizeChatMigrationSession(payload, index))
+        const session = normalizeChatMigrationSession(payload, index)
+        if (typeof expandedId === 'string' && session.id !== expandedId) {
+          malformedRecordCount += 1
+          continue
+        }
+        sessions.push(expandedId === undefined ? session : chatHistoryView(session, expandedId))
+        messageCount += session.messages.length
       } catch {
         malformedRecordCount += 1
       }
-    })
+    }
     sessions.sort((a, b) => b.lastActiveAt - a.lastActiveAt)
 
     return {
@@ -402,9 +412,9 @@ export async function readChatLocalDataSessions(options = {}) {
       targetDomainId: LOCAL_DATA_CHAT_SESSIONS_DOMAIN_ID,
       schemaVersion: state.schemaVersion,
       recordPayloadsIncluded: true,
-      recordCount: rows.length,
+      recordCount,
       validSessionCount: sessions.length,
-      messageCount: sessions.reduce((sum, session) => sum + session.messages.length, 0),
+      messageCount,
       malformedRecordCount,
       sessions,
       errorKind: null,

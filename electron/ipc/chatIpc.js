@@ -1,4 +1,5 @@
 // @ts-check
+import { chatRequestLifetime } from './chatRequestLifetime.js'
 import { ipcMain } from 'electron'
 import {
   CHAT_IPC_ERROR_CODES,
@@ -114,463 +115,465 @@ function buildPreflightIpcError(preflightFailure) {
  * @param {{ begin: () => void, succeed: () => void, cancel: () => void, retryResume: () => void, retryWait: (reason: string) => void, fail: (kind: string, code?: string) => void } | undefined} deps.companionPresence
  */
 export function register({ activeChatStreamControllers, CHAT_REQUEST_TIMEOUT_MS, CONNECTION_TEST_TIMEOUT_MS, companionPresence }) {
+  const { withChatRequest, abort } = chatRequestLifetime(activeChatStreamControllers)
   ipcMain.handle('chat:complete', async (event, payload) => {
     requireTrustedSender(event)
     payload = validateChatCompletionPayload('chat:complete', payload)
-    const requestPayload = await resolveVaultRefsForSender(event.sender, payload, ['apiKey'])
-    expectString(requestPayload?.baseUrl, 'payload.baseUrl')
-    assertArray(requestPayload?.messages, 'payload.messages')
-    const baseUrl = normalizeBaseUrl(requestPayload.baseUrl)
-    const safety = checkChatBaseUrlSafety(baseUrl)
-    if (!safety.ok) {
-      throw buildChatIpcError(
-        CHAT_IPC_ERROR_CODES.UNSAFE_BASE_URL,
-        `API base URL rejected (${safety.reason})`,
-      )
-    }
-    const providerId = normalizeChatProviderId(requestPayload.providerId, baseUrl, requestPayload.model)
-    const preflightFailure = getChatConnectionTestPreflightFailure({
-      providerId,
-      apiKey: requestPayload.apiKey,
-    })
-    if (preflightFailure) {
-      console.warn('[chat:complete] preflight blocked', {
-        traceId: requestPayload.traceId ?? '',
+    return withChatRequest(event.sender, payload.requestId, async (abortController) => {
+      const requestPayload = await resolveVaultRefsForSender(event.sender, payload, ['apiKey'])
+      abortController.signal.throwIfAborted()
+      expectString(requestPayload?.baseUrl, 'payload.baseUrl')
+      assertArray(requestPayload?.messages, 'payload.messages')
+      const baseUrl = normalizeBaseUrl(requestPayload.baseUrl)
+      const safety = checkChatBaseUrlSafety(baseUrl)
+      if (!safety.ok) {
+        throw buildChatIpcError(
+          CHAT_IPC_ERROR_CODES.UNSAFE_BASE_URL,
+          `API base URL rejected (${safety.reason})`,
+        )
+      }
+      const providerId = normalizeChatProviderId(requestPayload.providerId, baseUrl, requestPayload.model)
+      const preflightFailure = getChatConnectionTestPreflightFailure({
         providerId,
-        model: requestPayload.model,
-        code: preflightFailure.code ?? 'chat_preflight_blocked',
+        apiKey: requestPayload.apiKey,
       })
-      throw buildPreflightIpcError(preflightFailure)
-    }
-    const requestSpec = buildChatRequest(requestPayload, { stream: false })
+      if (preflightFailure) {
+        console.warn('[chat:complete] preflight blocked', {
+          traceId: requestPayload.traceId ?? '',
+          providerId,
+          model: requestPayload.model,
+          code: preflightFailure.code ?? 'chat_preflight_blocked',
+        })
+        throw buildPreflightIpcError(preflightFailure)
+      }
+      const requestSpec = buildChatRequest(requestPayload, { stream: false })
 
-    console.info('[chat:complete] request', {
-      traceId: requestPayload.traceId ?? '',
-      providerId,
-      baseUrl: redactSensitiveErrorText(baseUrl),
-      model: requestPayload.model,
-      messageCount: Array.isArray(requestPayload.messages) ? requestPayload.messages.length : 0,
-      temperature: requestPayload.temperature ?? 0.8,
-      maxTokens: requestPayload.maxTokens ?? 500,
-    })
-
-    let response
-    companionPresence?.begin()
-    try {
-      // Bounded retry on transient 429/5xx/network blips before surfacing a
-      // failure (the higher-level key/provider failover then takes over). One
-      // retry keeps an interactive turn from stalling. Non-streaming, so the
-      // wrapper's body-drain-and-retry is safe.
-      response = await performNetworkRequestWithRetry(requestSpec.endpoint, {
-        allowPrivateNetwork: true,
-        method: 'POST',
-        headers: requestSpec.headers,
-        body: requestSpec.body,
-        // Re-check every redirect hop so a poisoned 30x can't reach IMDS/private
-        // hosts past the first-hop SSRF check (see chat:test-connection).
-        followRedirectsSafely: true,
-        timeoutMs: CHAT_REQUEST_TIMEOUT_MS,
-        timeoutMessage: CHAT_IPC_ERROR_CODES.TIMEOUT,
-        maxAttempts: 2,
-        onAttempt: () => companionPresence?.retryResume(),
-        onRetry: (/** @type {{ attempt: number, reason: string }} */ { attempt, reason }) => {
-          companionPresence?.retryWait(reason)
-          console.warn('[chat:complete] transient failure, retrying', { attempt, reason })
-        },
-      })
-    } catch (error) {
-      const reason = getRedactedErrorMessage(error)
-      const ipcCode = classifyChatTransportFailure(error)
-      // Transport-level failure: the provider never answered, so presence is
-      // 'offline' rather than 'error'.
-      companionPresence?.fail('offline', ipcCode)
-      console.error('[chat:complete] network failure', {
+      console.info('[chat:complete] request', {
         traceId: requestPayload.traceId ?? '',
         providerId,
         baseUrl: redactSensitiveErrorText(baseUrl),
         model: requestPayload.model,
-        reason,
+        messageCount: Array.isArray(requestPayload.messages) ? requestPayload.messages.length : 0,
+        temperature: requestPayload.temperature ?? 0.8,
+        maxTokens: requestPayload.maxTokens ?? 500,
       })
-      throw buildChatIpcError(
-        ipcCode,
-        `chat request failed: ${reason}`,
-        { cause: error },
-      )
-    }
 
-    const data = await response.json().catch((/** @type {{ message?: string } | null | undefined} */ parseErr) => {
-      console.warn('[chat:complete] response body is not valid JSON:', parseErr?.message)
-      return {}
-    })
+      let response
+      companionPresence?.begin()
+      try {
+        response = await performNetworkRequestWithRetry(requestSpec.endpoint, {
+          allowPrivateNetwork: true,
+          method: 'POST',
+          signal: abortController.signal,
+          headers: requestSpec.headers,
+          body: requestSpec.body,
+          // Re-check every redirect hop so a poisoned 30x can't reach IMDS/private
+          // hosts past the first-hop SSRF check (see chat:test-connection).
+          followRedirectsSafely: true,
+          timeoutMs: CHAT_REQUEST_TIMEOUT_MS,
+          timeoutMessage: CHAT_IPC_ERROR_CODES.TIMEOUT,
+          maxAttempts: 2,
+          onAttempt: () => companionPresence?.retryResume(),
+          onRetry: (/** @type {{ attempt: number, reason: string }} */ { attempt, reason }) => {
+            companionPresence?.retryWait(reason)
+            console.warn('[chat:complete] transient failure, retrying', { attempt, reason })
+          },
+        })
+      } catch (error) {
+        if (abortController.signal.aborted) {
+          companionPresence?.cancel()
+          throw error
+        }
+        const reason = getRedactedErrorMessage(error)
+        const ipcCode = classifyChatTransportFailure(error)
+        // Transport-level failure: the provider never answered, so presence is
+        // 'offline' rather than 'error'.
+        companionPresence?.fail('offline', ipcCode)
+        console.error('[chat:complete] network failure', {
+          traceId: requestPayload.traceId ?? '',
+          providerId,
+          baseUrl: redactSensitiveErrorText(baseUrl),
+          model: requestPayload.model,
+          reason,
+        })
+        throw buildChatIpcError(
+          ipcCode,
+          `chat request failed: ${reason}`,
+          { cause: error },
+        )
+      }
 
-    if (!response.ok) {
-      // The provider answered with an error status — a request error, not an
-      // reachability problem, so presence is 'error'.
-      companionPresence?.fail('error')
-      console.warn('[chat:complete] request failed', {
+      const data = await response.json().catch((/** @type {{ message?: string } | null | undefined} */ parseErr) => {
+        console.warn('[chat:complete] response body is not valid JSON:', parseErr?.message)
+        return {}
+      })
+
+      if (abortController.signal.aborted) {
+        companionPresence?.cancel()
+        abortController.signal.throwIfAborted()
+      }
+      if (!response.ok) {
+        // The provider answered with an error status — a request error, not an
+        // reachability problem, so presence is 'error'.
+        companionPresence?.fail('error')
+        console.warn('[chat:complete] request failed', {
+          traceId: requestPayload.traceId ?? '',
+          providerId,
+          baseUrl: redactSensitiveErrorText(baseUrl),
+          model: requestPayload.model,
+          status: response.status,
+          message: redactSensitiveErrorText(data?.error?.message ?? data?.message ?? ''),
+        })
+        if (response.status === 401) {
+          const error = /** @type {ChatIpcError} */ (buildChatIpcError(
+            requestPayload.apiKey || !chatProviderRequiresApiKey(providerId)
+              ? CHAT_IPC_ERROR_CODES.AUTH_FAILED
+              : CHAT_IPC_ERROR_CODES.MISSING_API_KEY,
+            'provider returned HTTP 401',
+          ))
+          error.status = 401
+          throw error
+        }
+
+        const providerMessage = redactSensitiveErrorText(data?.error?.message ?? data?.message)
+        if (providerMessage) {
+          throw new Error(providerMessage)
+        }
+        throw buildChatIpcError(
+          chatIpcErrorCodeForStatus(response.status),
+          `provider returned HTTP ${response.status} without an error body`,
+        )
+      }
+
+      const content = extractChatResponseContent(requestSpec.protocol, data)
+      const toolCalls = extractChatResponseToolCalls(requestSpec.protocol, data)
+      const finishReason = extractChatResponseFinishReason(requestSpec.protocol, data)
+      const reasoning = extractChatResponseReasoning(requestSpec.protocol, data)
+
+      if (!content && !toolCalls) {
+        companionPresence?.fail('error', CHAT_IPC_ERROR_CODES.EMPTY_CONTENT)
+        throw buildEmptyChatContentError({
+          reasoningLength: reasoning.length,
+          finishReason,
+        })
+      }
+
+      console.info('[chat:complete] success', {
         traceId: requestPayload.traceId ?? '',
-        providerId,
         baseUrl: redactSensitiveErrorText(baseUrl),
         model: requestPayload.model,
-        status: response.status,
-        message: redactSensitiveErrorText(data?.error?.message ?? data?.message ?? ''),
-      })
-      if (response.status === 401) {
-        const error = /** @type {ChatIpcError} */ (buildChatIpcError(
-          requestPayload.apiKey || !chatProviderRequiresApiKey(providerId)
-            ? CHAT_IPC_ERROR_CODES.AUTH_FAILED
-            : CHAT_IPC_ERROR_CODES.MISSING_API_KEY,
-          'provider returned HTTP 401',
-        ))
-        error.status = 401
-        throw error
-      }
-
-      const providerMessage = redactSensitiveErrorText(data?.error?.message ?? data?.message)
-      if (providerMessage) {
-        throw new Error(providerMessage)
-      }
-      throw buildChatIpcError(
-        chatIpcErrorCodeForStatus(response.status),
-        `provider returned HTTP ${response.status} without an error body`,
-      )
-    }
-
-    const content = extractChatResponseContent(requestSpec.protocol, data)
-    const toolCalls = extractChatResponseToolCalls(requestSpec.protocol, data)
-    const finishReason = extractChatResponseFinishReason(requestSpec.protocol, data)
-    const reasoning = extractChatResponseReasoning(requestSpec.protocol, data)
-
-    if (!content && !toolCalls) {
-      companionPresence?.fail('error', CHAT_IPC_ERROR_CODES.EMPTY_CONTENT)
-      throw buildEmptyChatContentError({
+        contentLength: (content || '').length,
+        toolCallCount: toolCalls?.length ?? 0,
         reasoningLength: reasoning.length,
-        finishReason,
       })
-    }
 
-    console.info('[chat:complete] success', {
-      traceId: requestPayload.traceId ?? '',
-      baseUrl: redactSensitiveErrorText(baseUrl),
-      model: requestPayload.model,
-      contentLength: (content || '').length,
-      toolCallCount: toolCalls?.length ?? 0,
-      reasoningLength: reasoning.length,
+      companionPresence?.succeed()
+      return {
+        content: content || '',
+        ...(toolCalls ? { tool_calls: toolCalls } : {}),
+        ...(finishReason ? { finish_reason: finishReason } : {}),
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
+      }
     })
-
-    companionPresence?.succeed()
-    return {
-      content: content || '',
-      ...(toolCalls ? { tool_calls: toolCalls } : {}),
-      ...(finishReason ? { finish_reason: finishReason } : {}),
-      ...(reasoning ? { reasoning_content: reasoning } : {}),
-    }
   })
 
   ipcMain.handle('chat:complete-stream', async (event, payload) => {
     requireTrustedSender(event)
     payload = validateChatCompletionPayload('chat:complete-stream', payload)
-    const requestPayload = await resolveVaultRefsForSender(event.sender, payload, ['apiKey'])
-    expectString(requestPayload?.baseUrl, 'payload.baseUrl')
-    assertArray(requestPayload?.messages, 'payload.messages')
-    const { requestId, ...chatPayload } = requestPayload
-    const baseUrl = normalizeBaseUrl(chatPayload.baseUrl)
-    const safety = checkChatBaseUrlSafety(baseUrl)
-    if (!safety.ok) {
-      throw buildChatIpcError(
-        CHAT_IPC_ERROR_CODES.UNSAFE_BASE_URL,
-        `API base URL rejected (${safety.reason})`,
-      )
-    }
-    const providerId = normalizeChatProviderId(chatPayload.providerId, baseUrl, chatPayload.model)
-    const preflightFailure = getChatConnectionTestPreflightFailure({
-      providerId,
-      apiKey: chatPayload.apiKey,
-    })
-    if (preflightFailure) {
-      throw buildPreflightIpcError(preflightFailure)
-    }
-    const requestSpec = buildChatRequest(chatPayload, { stream: true })
-
-    console.info('[chat:stream] request', {
-      requestId,
-      providerId,
-      baseUrl: redactSensitiveErrorText(baseUrl),
-      model: chatPayload.model,
-      messageCount: Array.isArray(chatPayload.messages) ? chatPayload.messages.length : 0,
-    })
-
-    const abortController = new AbortController()
-    activeChatStreamControllers.set(requestId, abortController)
-
-    let response
-    companionPresence?.begin()
-    try {
-      // The retry wrapper only re-issues on a non-ok status (known at header
-      // time) or an initial connection error — never once a 200 body has begun
-      // streaming — so there's no risk of duplicate partial output. An aborted
-      // signal still bubbles immediately.
-      response = await performNetworkRequestWithRetry(requestSpec.endpoint, {
-        allowPrivateNetwork: true,
-        method: 'POST',
-        headers: requestSpec.headers,
-        body: requestSpec.body,
-        signal: abortController.signal,
-        // Re-check every redirect hop so a poisoned 30x can't reach IMDS/private
-        // hosts past the first-hop SSRF check (see chat:test-connection). Only
-        // headers are exchanged during redirects — the 200 stream is untouched.
-        followRedirectsSafely: true,
-        timeoutMs: CHAT_REQUEST_TIMEOUT_MS,
-        timeoutMessage: CHAT_IPC_ERROR_CODES.TIMEOUT,
-        maxAttempts: 2,
-        onAttempt: () => companionPresence?.retryResume(),
-        onRetry: (/** @type {{ attempt: number, reason: string }} */ { attempt, reason }) => {
-          companionPresence?.retryWait(reason)
-          console.warn('[chat:stream] transient failure, retrying', { attempt, reason })
-        },
-      })
-    } catch (error) {
-      const reason = getRedactedErrorMessage(error)
-      activeChatStreamControllers.delete(requestId)
-      const ipcCode = classifyChatTransportFailure(error)
-      // A user abort is a neutral wind-down; only genuine transport failures
-      // mark presence 'offline'.
-      if (abortController.signal.aborted) {
-        companionPresence?.cancel()
-      } else {
-        companionPresence?.fail('offline', ipcCode)
-      }
-      console.error('[chat:stream] network failure', { requestId, reason })
-      throw buildChatIpcError(
-        ipcCode,
-        `chat stream request failed: ${reason}`,
-        { cause: error },
-      )
-    }
-
-    if (!response.ok) {
-      activeChatStreamControllers.delete(requestId)
-      // The provider answered with an error status — a request error, not a
-      // reachability problem, so presence is 'error'.
-      companionPresence?.fail('error')
-      const data = await response.json().catch(() => ({}))
-      if (response.status === 401) {
+    return withChatRequest(event.sender, payload.requestId, async (abortController) => {
+      const requestPayload = await resolveVaultRefsForSender(event.sender, payload, ['apiKey'])
+      abortController.signal.throwIfAborted()
+      expectString(requestPayload?.baseUrl, 'payload.baseUrl')
+      assertArray(requestPayload?.messages, 'payload.messages')
+      const { requestId, ...chatPayload } = requestPayload
+      const baseUrl = normalizeBaseUrl(chatPayload.baseUrl)
+      const safety = checkChatBaseUrlSafety(baseUrl)
+      if (!safety.ok) {
         throw buildChatIpcError(
-          chatPayload.apiKey || !chatProviderRequiresApiKey(providerId)
-            ? CHAT_IPC_ERROR_CODES.AUTH_FAILED
-            : CHAT_IPC_ERROR_CODES.MISSING_API_KEY,
-          'provider returned HTTP 401',
+          CHAT_IPC_ERROR_CODES.UNSAFE_BASE_URL,
+          `API base URL rejected (${safety.reason})`,
         )
       }
-      const providerMessage = redactSensitiveErrorText(data?.error?.message ?? data?.message)
-      if (providerMessage) {
-        throw new Error(providerMessage)
+      const providerId = normalizeChatProviderId(chatPayload.providerId, baseUrl, chatPayload.model)
+      const preflightFailure = getChatConnectionTestPreflightFailure({
+        providerId,
+        apiKey: chatPayload.apiKey,
+      })
+      if (preflightFailure) {
+        throw buildPreflightIpcError(preflightFailure)
       }
-      throw buildChatIpcError(
-        chatIpcErrorCodeForStatus(response.status),
-        `provider returned HTTP ${response.status} without an error body`,
-      )
-    }
+      const requestSpec = buildChatRequest(chatPayload, { stream: true })
 
-    let fullContent = ''
-    let fullReasoning = ''
-    /** @type {string | null} */
-    let finishReason = null
-    /** @type {Map<number, { id: string, type: string, function: { name: string, arguments: string } }>} */
-    const toolCallAccumulator = new Map()
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let sseBuffer = ''
-    let streamCompleted = false
+      console.info('[chat:stream] request', {
+        requestId,
+        providerId,
+        baseUrl: redactSensitiveErrorText(baseUrl),
+        model: chatPayload.model,
+        messageCount: Array.isArray(chatPayload.messages) ? chatPayload.messages.length : 0,
+      })
 
-    /** @param {Array<{ index?: number, id?: string, type?: string, function?: { name?: string, arguments?: string } }>} fragments */
-    const mergeToolCallFragments = (fragments) => {
-      for (const frag of fragments) {
-        const key = typeof frag?.index === 'number' && Number.isFinite(frag.index) ? frag.index : 0
-        const existing = toolCallAccumulator.get(key) ?? {
-          id: '',
-          type: 'function',
-          function: { name: '', arguments: '' },
-        }
-        if (frag.id) existing.id = frag.id
-        if (frag.type) existing.type = frag.type
-        if (frag.function?.name) existing.function.name = frag.function.name
-        if (typeof frag.function?.arguments === 'string') {
-          existing.function.arguments =
-            (existing.function.arguments ?? '') + frag.function.arguments
-        }
-        toolCallAccumulator.set(key, existing)
-      }
-    }
-
-    /** @param {string} line */
-    const processSseLine = (line) => {
-      const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith(':') || !trimmed.startsWith('data:')) {
-        return false
-      }
-
-      const jsonStr = trimmed.slice(5).trim()
-      if (jsonStr === '[DONE]') {
-        return true
-      }
-
-      let parsed
+      let response
+      companionPresence?.begin()
       try {
-        parsed = JSON.parse(jsonStr)
-      } catch {
-        return false // Malformed SSE line — expected, skip
-      }
-
-      try {
-        finishReason = extractChatResponseFinishReason(requestSpec.protocol, parsed) ?? finishReason
-
-        const rawDelta = extractChatStreamingDeltaContent(requestSpec.protocol, parsed)
-        const delta = trimChatStreamingDelta(fullContent, rawDelta)
-        if (delta) {
-          fullContent += delta
-          if (!event.sender.isDestroyed()) {
-            event.sender.send('chat:stream-delta', { requestId, delta })
-          }
+        response = await performNetworkRequestWithRetry(requestSpec.endpoint, {
+          allowPrivateNetwork: true,
+          method: 'POST',
+          headers: requestSpec.headers,
+          body: requestSpec.body,
+          signal: abortController.signal,
+          // Re-check every redirect hop so a poisoned 30x can't reach IMDS/private
+          // hosts past the first-hop SSRF check (see chat:test-connection). Only
+          // headers are exchanged during redirects — the 200 stream is untouched.
+          followRedirectsSafely: true,
+          timeoutMs: CHAT_REQUEST_TIMEOUT_MS,
+          timeoutMessage: CHAT_IPC_ERROR_CODES.TIMEOUT,
+          maxAttempts: 2,
+          onAttempt: () => companionPresence?.retryResume(),
+          onRetry: (/** @type {{ attempt: number, reason: string }} */ { attempt, reason }) => {
+            companionPresence?.retryWait(reason)
+            console.warn('[chat:stream] transient failure, retrying', { attempt, reason })
+          },
+        })
+      } catch (error) {
+        const reason = getRedactedErrorMessage(error)
+        const ipcCode = classifyChatTransportFailure(error)
+        // A user abort is a neutral wind-down; only genuine transport failures
+        // mark presence 'offline'.
+        if (abortController.signal.aborted) {
+          companionPresence?.cancel()
+        } else {
+          companionPresence?.fail('offline', ipcCode)
         }
-
-        const reasoningDelta = extractChatStreamingDeltaReasoning(requestSpec.protocol, parsed)
-        if (reasoningDelta) {
-          fullReasoning += reasoningDelta
-          if (!event.sender.isDestroyed()) {
-            event.sender.send('chat:stream-delta', {
-              requestId,
-              delta: '',
-              reasoning_delta: reasoningDelta,
-            })
-          }
-        }
-
-        const toolCallFragments = extractChatStreamingDeltaToolCalls(
-          requestSpec.protocol,
-          parsed,
+        console.error('[chat:stream] network failure', { requestId, reason })
+        throw buildChatIpcError(
+          ipcCode,
+          `chat stream request failed: ${reason}`,
+          { cause: error },
         )
-        if (toolCallFragments?.length) {
-          mergeToolCallFragments(toolCallFragments)
-        }
-
-        return isChatStreamingPayloadTerminal(requestSpec.protocol, parsed)
-      } catch (err) {
-        console.error(
-          '[chat:stream] delta extraction error:',
-          /** @type {{ message?: string } | null | undefined} */ (err)?.message,
-        )
-        return false
-      }
-    }
-
-    let streamError = null
-    try {
-      while (!streamCompleted) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        sseBuffer += decoder.decode(value, { stream: true })
-        const lines = sseBuffer.split('\n')
-        sseBuffer = lines.pop() ?? ''
-
-        for (const line of lines) {
-          if (processSseLine(line)) {
-            streamCompleted = true
-            break
-          }
-        }
       }
 
-      if (!streamCompleted && sseBuffer.trim()) {
-        streamCompleted = processSseLine(sseBuffer)
-      }
-    } catch (err) {
-      // Capture so we can still emit a `done:true` frame to the renderer
-      // (otherwise the UI's isStreaming flag stays stuck forever) and
-      // re-throw after the cleanup runs.
-      streamError = err
-    } finally {
-      activeChatStreamControllers.delete(requestId)
-      reader.releaseLock()
-
-      // Always emit a terminal frame so the renderer's stream consumer
-      // resolves. Without this, mid-stream errors would leave `isStreaming`
-      // stuck and the user would think the assistant is still typing.
-      if (!event.sender.isDestroyed()) {
-        const terminalPayload = streamError
-          ? {
-              requestId,
-              delta: '',
-              done: true,
-              error: getRedactedErrorMessage(streamError),
-            }
-          : { requestId, delta: '', done: true }
-        try {
-          event.sender.send('chat:stream-delta', terminalPayload)
-        } catch (sendErr) {
-          console.warn(
-            '[chat:stream] failed to emit terminal frame:',
-            /** @type {{ message?: string } | null | undefined} */ (sendErr)?.message,
+      if (!response.ok) {
+        // The provider answered with an error status — a request error, not a
+        // reachability problem, so presence is 'error'.
+        companionPresence?.fail('error')
+        const data = await response.json().catch(() => ({}))
+        if (response.status === 401) {
+          throw buildChatIpcError(
+            chatPayload.apiKey || !chatProviderRequiresApiKey(providerId)
+              ? CHAT_IPC_ERROR_CODES.AUTH_FAILED
+              : CHAT_IPC_ERROR_CODES.MISSING_API_KEY,
+            'provider returned HTTP 401',
           )
         }
+        const providerMessage = redactSensitiveErrorText(data?.error?.message ?? data?.message)
+        if (providerMessage) {
+          throw new Error(providerMessage)
+        }
+        throw buildChatIpcError(
+          chatIpcErrorCodeForStatus(response.status),
+          `provider returned HTTP ${response.status} without an error body`,
+        )
       }
-    }
 
-    if (streamError) {
-      // A user abort is a neutral wind-down; a genuine mid-stream break after
-      // a 200 answer counts as a request error — the provider was demonstrably
-      // reachable when headers arrived.
-      if (abortController.signal.aborted) {
-        companionPresence?.cancel()
-      } else {
-        companionPresence?.fail('error')
+      let fullContent = ''
+      let fullReasoning = ''
+      /** @type {string | null} */
+      let finishReason = null
+      /** @type {Map<number, { id: string, type: string, function: { name: string, arguments: string } }>} */
+      const toolCallAccumulator = new Map()
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let sseBuffer = ''
+      let streamCompleted = false
+
+      /** @param {Array<{ index?: number, id?: string, type?: string, function?: { name?: string, arguments?: string } }>} fragments */
+      const mergeToolCallFragments = (fragments) => {
+        for (const frag of fragments) {
+          const key = typeof frag?.index === 'number' && Number.isFinite(frag.index) ? frag.index : 0
+          const existing = toolCallAccumulator.get(key) ?? {
+            id: '',
+            type: 'function',
+            function: { name: '', arguments: '' },
+          }
+          if (frag.id) existing.id = frag.id
+          if (frag.type) existing.type = frag.type
+          if (frag.function?.name) existing.function.name = frag.function.name
+          if (typeof frag.function?.arguments === 'string') {
+            existing.function.arguments =
+              (existing.function.arguments ?? '') + frag.function.arguments
+          }
+          toolCallAccumulator.set(key, existing)
+        }
       }
-    }
-    // Re-surface the original error to the invoker promise so callers
-    // see the rejection just like before — the change above is purely
-    // additive on the streaming side.
-    if (streamError) throw new Error(getRedactedErrorMessage(streamError))
 
-    const content = extractChatResponseContent(requestSpec.protocol, { content: fullContent })
+      /** @param {string} line */
+      const processSseLine = (line) => {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith(':') || !trimmed.startsWith('data:')) {
+          return false
+        }
 
-    const toolCalls = toolCallAccumulator.size > 0
-      ? [...toolCallAccumulator.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([, tc]) => ({
-            id: tc.id || `call_${Math.random().toString(36).slice(2, 10)}`,
-            type: tc.type || 'function',
-            function: {
-              name: tc.function.name || '',
-              arguments: tc.function.arguments || '',
-            },
-          }))
-          .filter((tc) => tc.function.name)
-      : null
+        const jsonStr = trimmed.slice(5).trim()
+        if (jsonStr === '[DONE]') {
+          return true
+        }
 
-    if (!content && !(toolCalls && toolCalls.length)) {
-      companionPresence?.fail('error', CHAT_IPC_ERROR_CODES.EMPTY_CONTENT)
-      throw buildEmptyChatContentError({
+        let parsed
+        try {
+          parsed = JSON.parse(jsonStr)
+        } catch {
+          return false // Malformed SSE line — expected, skip
+        }
+
+        try {
+          finishReason = extractChatResponseFinishReason(requestSpec.protocol, parsed) ?? finishReason
+
+          const rawDelta = extractChatStreamingDeltaContent(requestSpec.protocol, parsed)
+          const delta = trimChatStreamingDelta(fullContent, rawDelta)
+          if (delta) {
+            fullContent += delta
+            if (!event.sender.isDestroyed()) {
+              event.sender.send('chat:stream-delta', { requestId, delta })
+            }
+          }
+
+          const reasoningDelta = extractChatStreamingDeltaReasoning(requestSpec.protocol, parsed)
+          if (reasoningDelta) {
+            fullReasoning += reasoningDelta
+            if (!event.sender.isDestroyed()) {
+              event.sender.send('chat:stream-delta', {
+                requestId,
+                delta: '',
+                reasoning_delta: reasoningDelta,
+              })
+            }
+          }
+
+          const toolCallFragments = extractChatStreamingDeltaToolCalls(
+            requestSpec.protocol,
+            parsed,
+          )
+          if (toolCallFragments?.length) {
+            mergeToolCallFragments(toolCallFragments)
+          }
+
+          return isChatStreamingPayloadTerminal(requestSpec.protocol, parsed)
+        } catch (err) {
+          console.error(
+            '[chat:stream] delta extraction error:',
+            /** @type {{ message?: string } | null | undefined} */ (err)?.message,
+          )
+          return false
+        }
+      }
+
+      let streamError = null
+      try {
+        while (!streamCompleted) {
+          const { done, value } = await reader.read()
+          if (done) break
+
+          sseBuffer += decoder.decode(value, { stream: true })
+          const lines = sseBuffer.split('\n')
+          sseBuffer = lines.pop() ?? ''
+
+          for (const line of lines) {
+            if (processSseLine(line)) {
+              streamCompleted = true
+              break
+            }
+          }
+        }
+
+        if (!streamCompleted && sseBuffer.trim()) {
+          streamCompleted = processSseLine(sseBuffer)
+        }
+      } catch (err) {
+        // Capture so we can still emit a `done:true` frame to the renderer
+        // (otherwise the UI's isStreaming flag stays stuck forever) and
+        // re-throw after the cleanup runs.
+        streamError = err
+      } finally {
+        reader.releaseLock()
+
+        // Always emit a terminal frame so the renderer's stream consumer
+        // resolves. Without this, mid-stream errors would leave `isStreaming`
+        // stuck and the user would think the assistant is still typing.
+        if (!event.sender.isDestroyed()) {
+          const terminalPayload = streamError
+            ? {
+                requestId,
+                delta: '',
+                done: true,
+                error: getRedactedErrorMessage(streamError),
+              }
+            : { requestId, delta: '', done: true }
+          try {
+            event.sender.send('chat:stream-delta', terminalPayload)
+          } catch (sendErr) {
+            console.warn(
+              '[chat:stream] failed to emit terminal frame:',
+              /** @type {{ message?: string } | null | undefined} */ (sendErr)?.message,
+            )
+          }
+        }
+      }
+
+      if (streamError) {
+        // A user abort is a neutral wind-down; a genuine mid-stream break after
+        // a 200 answer counts as a request error — the provider was demonstrably
+        // reachable when headers arrived.
+        if (abortController.signal.aborted) {
+          companionPresence?.cancel()
+        } else {
+          companionPresence?.fail('error')
+        }
+      }
+      // Re-surface the original error to the invoker promise so callers
+      // see the rejection just like before — the change above is purely
+      // additive on the streaming side.
+      if (streamError) throw new Error(getRedactedErrorMessage(streamError))
+
+      const content = extractChatResponseContent(requestSpec.protocol, { content: fullContent })
+
+      const toolCalls = toolCallAccumulator.size > 0
+        ? [...toolCallAccumulator.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([, tc]) => ({
+              id: tc.id || `call_${Math.random().toString(36).slice(2, 10)}`,
+              type: tc.type || 'function',
+              function: {
+                name: tc.function.name || '',
+                arguments: tc.function.arguments || '',
+              },
+            }))
+            .filter((tc) => tc.function.name)
+        : null
+
+      if (!content && !(toolCalls && toolCalls.length)) {
+        companionPresence?.fail('error', CHAT_IPC_ERROR_CODES.EMPTY_CONTENT)
+        throw buildEmptyChatContentError({
+          reasoningLength: fullReasoning.length,
+          finishReason,
+        })
+      }
+
+      console.info('[chat:stream] success', {
+        requestId,
+        model: chatPayload.model,
+        contentLength: (content || '').length,
+        toolCallCount: toolCalls?.length ?? 0,
         reasoningLength: fullReasoning.length,
-        finishReason,
       })
-    }
 
-    console.info('[chat:stream] success', {
-      requestId,
-      model: chatPayload.model,
-      contentLength: (content || '').length,
-      toolCallCount: toolCalls?.length ?? 0,
-      reasoningLength: fullReasoning.length,
+      companionPresence?.succeed()
+      return {
+        content: content || '',
+        ...(toolCalls && toolCalls.length ? { tool_calls: toolCalls } : {}),
+        ...(finishReason ? { finish_reason: finishReason } : {}),
+        ...(fullReasoning ? { reasoning_content: fullReasoning } : {}),
+      }
     })
-
-    companionPresence?.succeed()
-    return {
-      content: content || '',
-      ...(toolCalls && toolCalls.length ? { tool_calls: toolCalls } : {}),
-      ...(finishReason ? { finish_reason: finishReason } : {}),
-      ...(fullReasoning ? { reasoning_content: fullReasoning } : {}),
-    }
   })
 
   ipcMain.handle('chat:abort-stream', async (event, payload = {}) => {
@@ -579,11 +582,7 @@ export function register({ activeChatStreamControllers, CHAT_REQUEST_TIMEOUT_MS,
     const requestId = String(payload.requestId ?? '').trim()
     if (!requestId) return
 
-    const controller = activeChatStreamControllers.get(requestId)
-    if (!controller) return
-
-    activeChatStreamControllers.delete(requestId)
-    controller.abort()
+    abort(event.sender, requestId)
   })
 
   ipcMain.handle('chat:test-connection', async (event, payload) => {

@@ -18,6 +18,7 @@
 // The detector tracks JSON brace depth + string/escape state so an inline `}`
 // or `<` inside a JSON string value never accidentally closes the block.
 
+import { ReasoningFilter } from '../../lib/reasoningFilter.ts'
 import type { ChatCompletionToolCall } from '../../types'
 import type { McpToolDescriptor } from './toolCallLoop.ts'
 
@@ -63,47 +64,30 @@ export function buildPromptModeInstructions(tools: McpToolDescriptor[]): string 
   ].join('\n')
 }
 
-/**
- * Find the matching index of `</tool_call>` for an opening tag at `openEnd`.
- * Tracks JSON string + escape state so a literal `</tool_call>` inside a
- * string value doesn't trip the scanner.  Returns -1 if no close is found.
- *
- * Importantly we do NOT require the inner content to be valid balanced JSON
- * — malformed inner blocks should still strip cleanly so the user never sees
- * raw `<tool_call>...` text in the bubble.
- */
-function findToolCallClose(content: string, openEnd: number): number {
-  let inString = false
-  let escape = false
+// Only the final response parser needs the JSON. During playback retain
+// just enough state to recognize a closing tag split across deltas.
+class ToolCallScanner {
+  private quoted = false
+  private escaped = false
+  private matched = 0
 
-  for (let i = openEnd; i < content.length; i += 1) {
-    const ch = content[i]
-
-    if (escape) {
-      escape = false
-      continue
-    }
-
-    if (inString) {
-      if (ch === '\\') {
-        escape = true
-      } else if (ch === '"') {
-        inString = false
+  /** Return the offset after the closing marker, or -1 for an unfinished call. */
+  scan(text: string, start: number) {
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i]
+      if (this.quoted) {
+        if (this.escaped) this.escaped = false
+        else if (ch === '\\') this.escaped = true
+        else if (ch === '"') this.quoted = false
+        continue
       }
-      continue
+      if (ch === '"') this.quoted = true
+      // The only possible overlapping prefix starts at another '<'.
+      this.matched = ch === TOOL_CALL_CLOSE[this.matched] ? this.matched + 1 : ch === '<' ? 1 : 0
+      if (this.matched === TOOL_CALL_CLOSE.length) return i + 1
     }
-
-    if (ch === '"') {
-      inString = true
-      continue
-    }
-
-    if (content.startsWith(TOOL_CALL_CLOSE, i)) {
-      return i
-    }
+    return -1
   }
-
-  return -1
 }
 
 /**
@@ -174,59 +158,40 @@ function parseToolCallPayload(rawJson: string): ChatCompletionToolCall | null {
  * completed response.
  */
 export class PromptModeStreamFilter {
-  private buffer = ''
-  private mode: 'normal' | 'inside' = 'normal'
+  private pending = ''
+  private call?: ToolCallScanner
 
-  /** Process a delta. Returns the safely-emittable text portion. */
   push(delta: string): string {
-    if (!delta) return ''
-    this.buffer += delta
-    return this.drain(false)
-  }
-
-  /** Flush at end of stream. Drops any unfinished marker. */
-  flush(): string {
-    if (this.mode === 'inside') {
-      this.buffer = ''
-      return ''
-    }
-    const out = this.buffer
-    this.buffer = ''
-    return out
-  }
-
-  private drain(forceEmitTail: boolean): string {
+    const text = this.pending + delta
+    this.pending = ''
     let output = ''
-    // Keep scanning while we complete open/close marker pairs in the buffer.
-    for (;;) {
-      if (this.mode === 'normal') {
-        const openIdx = this.buffer.indexOf(TOOL_CALL_OPEN)
-        if (openIdx === -1) {
-          // Hold back only the trailing bytes that could be the start of an
-          // opening marker (e.g. "<too" pending the next delta's "l_call>").
-          const holdBack = forceEmitTail ? 0 : longestOpenTagPrefixSuffix(this.buffer)
-          const emitLen = this.buffer.length - holdBack
-          if (emitLen > 0) {
-            output += this.buffer.slice(0, emitLen)
-            this.buffer = this.buffer.slice(emitLen)
-          }
-          break
-        }
-        output += this.buffer.slice(0, openIdx)
-        this.buffer = this.buffer.slice(openIdx + TOOL_CALL_OPEN.length)
-        this.mode = 'inside'
+    let cursor = 0
+    while (cursor < text.length) {
+      if (this.call) {
+        cursor = this.call.scan(text, cursor)
+        if (cursor < 0) break
+        this.call = undefined
         continue
       }
-
-      const closeIdx = findToolCallClose(this.buffer, 0)
-      if (closeIdx === -1) {
-        // Need more text — keep buffering, emit nothing.
-        break
+      const open = text.indexOf(TOOL_CALL_OPEN, cursor)
+      if (open < 0) {
+        const tail = text.slice(cursor)
+        const end = tail.length - longestOpenTagPrefixSuffix(tail)
+        this.pending = tail.slice(end)
+        return output + tail.slice(0, end)
       }
-      this.buffer = this.buffer.slice(closeIdx + TOOL_CALL_CLOSE.length)
-      this.mode = 'normal'
+      output += text.slice(cursor, open)
+      cursor = open + TOOL_CALL_OPEN.length
+      this.call = new ToolCallScanner()
     }
     return output
+  }
+
+  flush(): string {
+    const tail = this.pending
+    this.pending = ''
+    this.call = undefined
+    return tail
   }
 }
 
@@ -247,37 +212,27 @@ export function extractPromptModeToolCalls(content: string): PromptModeExtractio
 
   const toolCalls: ChatCompletionToolCall[] = []
   const cleanedParts: string[] = []
+  const reasoning = new ReasoningFilter()
   let cursor = 0
 
   while (cursor < content.length) {
     const openIdx = content.indexOf(TOOL_CALL_OPEN, cursor)
-    if (openIdx === -1) {
-      cleanedParts.push(content.slice(cursor))
-      break
-    }
-
+    if (openIdx === -1) break
     const openEnd = openIdx + TOOL_CALL_OPEN.length
-    const closeIdx = findToolCallClose(content, openEnd)
-    if (closeIdx === -1) {
-      // Unbalanced opening tag — treat the rest of the buffer as plain text
-      // so partial output (e.g. mid-stream) doesn't get silently dropped.
-      cleanedParts.push(content.slice(cursor))
-      break
+    const end = new ToolCallScanner().scan(content, openEnd)
+    if (end === -1) break // Leave unfinished markers in the plain text tail.
+
+    // Scan only intervening prose. Keep JSON opaque so literal tags in
+    // arguments cannot change visibility or alter the arguments themselves.
+    cleanedParts.push(reasoning.scan(content.slice(cursor, openIdx)))
+    if (!reasoning.hidden) {
+      const parsed = parseToolCallPayload(content.slice(openEnd, end - TOOL_CALL_CLOSE.length).trim())
+      if (parsed) toolCalls.push(parsed)
     }
-
-    const innerJson = content.slice(openEnd, closeIdx).trim()
-    const parsed = parseToolCallPayload(innerJson)
-
-    // Always strip the marker from displayable content, even if parsing fails
-    // — leaking raw `<tool_call>{...` to the UI looks worse than dropping it.
-    cleanedParts.push(content.slice(cursor, openIdx))
-    if (parsed) {
-      toolCalls.push(parsed)
-    }
-
-    cursor = closeIdx + TOOL_CALL_CLOSE.length
+    cursor = end
   }
 
+  cleanedParts.push(reasoning.scan(content.slice(cursor)))
   return {
     toolCalls,
     cleanedContent: cleanedParts.join('').replace(/[ \t]*\n[ \t]*\n[ \t]*\n+/g, '\n\n').trim(),

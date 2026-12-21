@@ -1,10 +1,11 @@
+import { ReasoningFilter } from '../../../lib/reasoningFilter.ts'
 import { PromptModeStreamFilter } from '../../../features/chat/promptModeMcp.ts'
 import { requestAssistantReplyStreaming } from '../../../features/chat/runtime.ts'
 import { selectToolDeliveryMode } from '../../../features/chat/systemPromptBuilder.ts'
 import {
   PerformanceTagStreamFilter,
   StageDirectionStreamFilter,
-  parseAssistantPerformanceContent,
+  assistantDisplayText,
 } from '../../../features/pet/performance.ts'
 import { voiceEmotionCueFromStageDirection, voiceEmotionCueFromTag } from '../../../features/voice/voiceEmotion.ts'
 import type { VoiceEmotionCue } from '../../../types/index.ts'
@@ -49,6 +50,29 @@ export async function consumeAssistantStream(
   turnState.streamingTtsControllerHolder = streamingTtsController
 
   let streamedReplyContent = ''
+  let frame: number | undefined
+  let shown = false
+  function cancelFrame() {
+    if (frame !== undefined) cancelAnimationFrame(frame)
+    frame = undefined
+  }
+  function showBubble(streaming: boolean) {
+    if (!isLatestTurn()) return
+    const content = assistantDisplayText(streamedReplyContent)
+    if (!content && !turnState.chatToolResult) return
+    shown = true
+    dependencies.presentPetDialogBubble({ content, toolResult: turnState.chatToolResult, streaming })
+  }
+  // Show the first visible text immediately. Coalesce only the display work,
+  // keeping speech and tool processing on the original delta timeline.
+  function updateBubble() {
+    if (!shown || typeof requestAnimationFrame !== 'function') return showBubble(true)
+    frame ??= requestAnimationFrame(() => {
+      frame = undefined
+      showBubble(true)
+    })
+  }
+
   // In prompt-mode MCP the model emits `<tool_call>...</tool_call>`
   // markers in plain text. The filter strips them from streaming
   // bubble/TTS so the user never sees raw JSON, while runToolCallLoop
@@ -64,6 +88,7 @@ export async function consumeAssistantStream(
   // from the final reply, but without this streaming twin they'd flash
   // in the bubble and get pronounced character-by-character over the
   // TTS channel.
+  const reasoning = new ReasoningFilter()
   const expressionOverrideStreamFilter = new PerformanceTagStreamFilter((kind, value) => {
     const cue = voiceEmotionCueFromTag(kind, value)
     if (cue) pendingVoiceCue = cue
@@ -82,64 +107,64 @@ export async function consumeAssistantStream(
   })
 
   const requestStreaming = dependencies.requestStreaming ?? requestAssistantReplyStreaming
-  const request = bindStreamingAbort(
-    requestStreaming(
-      currentSettings,
-      nextMessages,
-      memoryContext,
-      (delta, done) => {
-        if (!isLatestTurn()) return
+  let closed = false
+  let roundOpen = false
+  function onDelta(delta: string, done: boolean) {
+    if (closed || !isLatestTurn()) return
+    roundOpen = !done
+    const afterPromptMode = promptModeStreamFilter
+      ? promptModeStreamFilter.push(delta) + (done ? promptModeStreamFilter.flush() : '')
+      : delta
+    const visibleDelta = expressionOverrideStreamFilter.push(reasoning.push(afterPromptMode, done))
+      + (done ? expressionOverrideStreamFilter.flush() : '')
 
-        const afterPromptMode = promptModeStreamFilter
-          ? promptModeStreamFilter.push(delta) + (done ? promptModeStreamFilter.flush() : '')
-          : delta
-        const visibleDelta = expressionOverrideStreamFilter.push(afterPromptMode)
-          + (done ? expressionOverrideStreamFilter.flush() : '')
+    streamedReplyContent += visibleDelta
+    if (done) {
+      cancelFrame()
+      if (visibleDelta || shown) showBubble(false)
+      shown = false
+    } else if (visibleDelta) {
+      updateBubble()
+    }
 
-        if (visibleDelta) {
-          streamedReplyContent += visibleDelta
-          const streamedPerformance = parseAssistantPerformanceContent(streamedReplyContent)
-          const streamedDisplayContent = streamedPerformance.displayContent
+    if (visibleDelta && streamingTtsController) {
+      const spokenDelta = stageDirectionSpeechFilter.push(visibleDelta)
+      if (spokenDelta) {
+        streamingTtsController.pushDelta(spokenDelta, pendingVoiceCue)
+        pendingVoiceCue = null
+      }
+    }
 
-          if (streamedDisplayContent || turnState.chatToolResult) {
-            dependencies.presentPetDialogBubble({
-              content: streamedDisplayContent,
-              toolResult: turnState.chatToolResult,
-              streaming: !done,
-            })
-          }
+    if (done && streamingTtsController) {
+      // Release any aside the speech filter is still holding — even when
+      // this final delta filtered to empty, so held text isn't lost from TTS.
+      const spokenTail = stageDirectionSpeechFilter.flush()
+      if (spokenTail) {
+        streamingTtsController.pushDelta(spokenTail, pendingVoiceCue)
+        pendingVoiceCue = null
+      }
+      // Per-LLM-round flush, not finalize: runToolCallLoop may fire
+      // another stream after a tool result, and its deltas also need
+      // to reach TTS. finalize() runs once at the end of the turn
+      // below, after `await request` settles.
+      streamingTtsController.flushPending()
+    }
+  }
 
-          if (streamingTtsController) {
-            const spokenDelta = stageDirectionSpeechFilter.push(visibleDelta)
-            if (spokenDelta) {
-              streamingTtsController.pushDelta(spokenDelta, pendingVoiceCue)
-              pendingVoiceCue = null
-            }
-          }
-        }
-
-        if (done && streamingTtsController) {
-          // Release any aside the speech filter is still holding — even when
-          // this final delta filtered to empty, so held text isn't lost from TTS.
-          const spokenTail = stageDirectionSpeechFilter.flush()
-          if (spokenTail) {
-            streamingTtsController.pushDelta(spokenTail, pendingVoiceCue)
-            pendingVoiceCue = null
-          }
-          // Per-LLM-round flush, not finalize: runToolCallLoop may fire
-          // another stream after a tool result, and its deltas also need
-          // to reach TTS. finalize() runs once at the end of the turn
-          // below, after `await request` settles.
-          streamingTtsController.flushPending()
-        }
-      },
-      assembled.requestOptions,
-    ),
-    (abort) => {
-      dependencies.setActiveStreamAbort(abort)
-    },
-  )
-  const response = await request
+  let response
+  try {
+    response = await bindStreamingAbort(
+      requestStreaming(currentSettings, nextMessages, memoryContext, onDelta, assembled.requestOptions),
+      dependencies.setActiveStreamAbort,
+    )
+    // A provider can resolve without a final marker. Drain both filters once.
+    if (roundOpen) onDelta('', true)
+  } finally {
+    // A round may lead to another tool call. Only settlement closes the turn.
+    closed = true
+    cancelFrame()
+    streamedReplyContent = ''
+  }
 
   // Turn complete — finalize the streaming TTS controller so the final
   // audio segment triggers settleSuccess and unblocks waitForCompletion.

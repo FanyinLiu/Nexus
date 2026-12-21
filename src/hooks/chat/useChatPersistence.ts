@@ -7,7 +7,7 @@ import {
   upsertChatSession,
 } from '../../lib'
 import { cancelDebouncedWrite, CHAT_STORAGE_KEY, mergeRemoteChatMessages, mirrorChatSessionToLocalData, remoteApplyConsumedByLocalLine, saveChatMessages, takePendingGreeting } from '../../lib/storage.ts'
-import { getCoreRuntime } from '../../lib/coreRuntime.ts'
+import { stableTextHash } from '../../lib/common.ts'
 import { getRedactedLogErrorMessage } from '../../lib/logRedaction.ts'
 import type { ChatMessage } from '../../types'
 import type { ChatSession } from '../../lib/storage.ts'
@@ -20,7 +20,7 @@ function messagesSignature(msgs: ChatMessage[]): string {
   const offers = msgs.map((message) => (
     `${message.loopOffer?.status ?? '-'}:${message.loopCheck?.status ?? '-'}`
   )).join('.')
-  return `${msgs.length}:${last.id}:${last.content.length}:${last.tone ?? ''}:${offers}`
+  return `${msgs.length}:${last.id}:${stableTextHash(last.content)}:${last.tone ?? ''}:${offers}`
 }
 
 export function useChatPersistence({
@@ -34,13 +34,10 @@ export function useChatPersistence({
   // be read during render without tripping react-hooks/refs.
   const [currentSessionId] = useState(() => createId('chat-session'))
   const [currentSessionStartedAt] = useState(() => Date.now())
-  const sessionIdRef = useRef<string | null>(null)
-  const mirroredMessageIdsRef = useRef<Set<string>>(new Set())
   const messagesSaveSkipRef = useRef(true)
   const remoteApplySignatureRef = useRef<string | null>(null)
   const lastSavedMessagesSignatureRef = useRef<string>('')
   const runtimeMirrorTimerRef = useRef<number | null>(null)
-  const pendingRuntimeMirrorSessionRef = useRef<ChatSession | null>(null)
 
   const applyRemoteMessages = useCallback((next: ChatMessage[]) => {
     setMessages((current) => {
@@ -53,6 +50,10 @@ export function useChatPersistence({
         // A local accept may still be waiting out the debounce. The other
         // window's list is already stored, so that older payload must not land.
         cancelDebouncedWrite(CHAT_STORAGE_KEY)
+        if (runtimeMirrorTimerRef.current !== null) {
+          window.clearTimeout(runtimeMirrorTimerRef.current)
+          runtimeMirrorTimerRef.current = null
+        }
       } else {
         // The local card decision is newer than the broadcast. Let the save
         // effect write it back so the other window stops reverting the card.
@@ -103,14 +104,12 @@ export function useChatPersistence({
 
     saveChatMessages(messages)
     upsertChatSession(sessionSnapshot)
-    pendingRuntimeMirrorSessionRef.current = sessionSnapshot
     if (runtimeMirrorTimerRef.current) {
       window.clearTimeout(runtimeMirrorTimerRef.current)
     }
     runtimeMirrorTimerRef.current = window.setTimeout(() => {
       runtimeMirrorTimerRef.current = null
-      const session = pendingRuntimeMirrorSessionRef.current
-      if (!session) return
+      const session = sessionSnapshot
       void mirrorChatSessionToLocalData(session)
         .then(({ attempted, result, reason }) => {
           if (attempted && result && !result.ok) {
@@ -121,26 +120,6 @@ export function useChatPersistence({
           console.warn('[chatLocalDataRuntimeMirror] mirror failed:', getRedactedLogErrorMessage(error))
         })
     }, 750)
-
-    const { sessionStore } = getCoreRuntime()
-    if (!sessionIdRef.current) {
-      const session = sessionStore.createSession('local-chat', 'Companion chat')
-      sessionIdRef.current = session.id
-    }
-    const mirrored = mirroredMessageIdsRef.current
-    for (const msg of messages) {
-      if (mirrored.has(msg.id)) continue
-      if (msg.role !== 'user' && msg.role !== 'assistant') {
-        mirrored.add(msg.id)
-        continue
-      }
-      sessionStore.appendMessage(sessionIdRef.current!, {
-        role: msg.role,
-        content: msg.content,
-        timestamp: Date.parse(msg.createdAt) || Date.now(),
-      })
-      mirrored.add(msg.id)
-    }
   }, [currentSessionId, currentSessionStartedAt, messages])
 
   useEffect(() => () => {

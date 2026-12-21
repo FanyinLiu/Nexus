@@ -1,7 +1,8 @@
 import { memo, useEffect, useMemo, useState } from 'react'
+import { chatHistoryView, type ChatHistoryView } from '../../../shared/chatHistoryView.js'
 import { PetControlIcon } from '../../components/PetControlIcon.tsx'
 import type { ConfirmFn } from '../../components/useConfirm.ts'
-import { loadChatSessions, removeChatSession, type ChatSession } from '../../lib'
+import { getChatSession, loadChatSessions, removeChatSession } from '../../lib'
 import {
   isChatLocalDataAuthorityActive,
   readChatSessionsFromLocalData,
@@ -68,54 +69,67 @@ export const HistorySectionV3 = memo(function HistorySectionV3({
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
   const chatAuthorityActive = isChatLocalDataAuthorityActive()
-  const [authoritativeSessions, setAuthoritativeSessions] = useState<ChatSession[] | null>(null)
+  const [sessions, setSessions] = useState<ChatHistoryView[]>([])
+  const [detail, setDetail] = useState<ChatHistoryView | null>(null)
 
   useEffect(() => {
-    if (!active || !chatAuthorityActive) {
-      setAuthoritativeSessions(null)
-      return undefined
+    if (!active) {
+      setSessions([])
+      setExpandedId(null)
+      return
     }
-
     let cancelled = false
-    setAuthoritativeSessions(null)
-    void readChatSessionsFromLocalData().then(({ sessions }) => {
-      if (cancelled || !sessions) return
-      setAuthoritativeSessions(sessions as ChatSession[])
-    })
-    return () => {
-      cancelled = true
-    }
+    const local = () => loadChatSessions().map(session => chatHistoryView(session, null))
+    if (chatAuthorityActive) {
+      void readChatSessionsFromLocalData(null).then(result => {
+        if (!cancelled) setSessions(result.sessions ?? local())
+      })
+    } else setSessions(local())
+    return () => { cancelled = true }
   }, [active, chatAuthorityActive, chatMessageCount, refreshKey])
 
-  const sessions = useMemo<ChatSession[]>(() => {
-    if (!active) return []
-    if (chatAuthorityActive && authoritativeSessions) return authoritativeSessions
-    return loadChatSessions()
-    // chatMessageCount and refreshKey deliberately invalidate the local store read.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, authoritativeSessions, chatAuthorityActive, chatMessageCount, refreshKey])
+  useEffect(() => {
+    setDetail(null)
+    if (!active || !expandedId || !sessions.some(session => session.id === expandedId)) return
+    let cancelled = false
+    const load = async () => {
+      const rows = chatAuthorityActive ? (await readChatSessionsFromLocalData(expandedId)).sessions : null
+      if (cancelled) return
+      const selected = rows?.find(item => item.id === expandedId)
+      const local = rows === null ? getChatSession(expandedId) : null
+      const session = local ? chatHistoryView(local, expandedId) : selected
+      if (!session) {
+        setExpandedId(null)
+        setSessions(list => list.filter(item => item.id !== expandedId))
+        return
+      }
+      setDetail(session)
+    }
+    void load()
+    return () => { cancelled = true }
+  }, [active, chatAuthorityActive, expandedId, sessions])
 
   const archivedSessions = useMemo(
-    () => sessions.filter((session) => session.id !== currentSessionId),
+    () => sessions.filter(session => session.id !== currentSessionId),
     [sessions, currentSessionId],
   )
 
-  const handleRemove = async (session: ChatSession) => {
+  const handleRemove = async ({ id, startedAt, lastActiveAt, title }: ChatHistoryView) => {
     const accepted = await confirm({
       message: ti('settings.history.delete_confirm'),
       tone: 'danger',
     })
     if (!accepted) return
 
-    removeChatSession(session.id)
+    removeChatSession(id)
     if (chatAuthorityActive) {
       void window.desktopPet?.localDataMirrorChatSession({
         confirmed: true,
-        session: { ...session, messages: [] },
+        session: { id, startedAt, lastActiveAt, title, messages: [] },
       })
     }
     setRefreshKey((value) => value + 1)
-    setExpandedId((value) => value === session.id ? null : value)
+    setExpandedId((value) => value === id ? null : value)
   }
 
   return (
@@ -182,8 +196,9 @@ export const HistorySectionV3 = memo(function HistorySectionV3({
           <SettingsV3Empty title={ti('settings.history.archived_empty')} />
         ) : (
           <ul className="settings-v3-collection" aria-label={ti('settings.history.archived_title')}>
-            {archivedSessions.map((session) => {
-              const expanded = expandedId === session.id
+            {archivedSessions.map((summary) => {
+              const expanded = expandedId === summary.id
+              const session = expanded && detail?.id === summary.id ? detail : summary
               const title = session.title ?? ti('settings.history.untitled_session')
               const transcriptId = `settings-v3-history-${encodeURIComponent(session.id)}`
               const toggleLabel = `${expanded
@@ -202,10 +217,10 @@ export const HistorySectionV3 = memo(function HistorySectionV3({
                   >
                     <span className="settings-v3-collection-row__title">{title}</span>
                     <span className="settings-v3-collection-row__preview">
-                      {session.messages.at(-1)?.content || ti('settings.history.empty_messages')}
+                      {session.preview || ti('settings.history.empty_messages')}
                     </span>
                     <span className="settings-v3-collection-row__meta">
-                      {formatTimestamp(session.lastActiveAt, uiLanguage)} · {session.messages.length}{' '}
+                      {formatTimestamp(session.lastActiveAt, uiLanguage)} · {session.messageCount}{' '}
                       {ti('settings.history.message_count_suffix')}
                     </span>
                   </button>
@@ -235,6 +250,7 @@ export const HistorySectionV3 = memo(function HistorySectionV3({
                   {expanded ? (
                     <div
                       id={transcriptId}
+                      aria-busy={session === summary}
                       style={{
                         gridColumn: '1 / -1',
                         overflow: 'hidden',
@@ -242,7 +258,7 @@ export const HistorySectionV3 = memo(function HistorySectionV3({
                         borderRadius: '10px',
                       }}
                     >
-                      {session.messages.length === 0 ? (
+                      {session.messageCount === 0 ? (
                         <SettingsV3Empty title={ti('settings.history.empty_messages')} />
                       ) : (
                         session.messages.map((message) => (

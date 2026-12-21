@@ -22,6 +22,7 @@ import type {
   MemoryRecallContext,
 } from '../../types'
 import type { ModelTier } from '../../core/routing/types.ts'
+import { createLogger } from '../../lib/logger.ts'
 import { pickTier } from '../../core/routing/SmartModelRouting.ts'
 import { getCoreRuntime, recordCostEntry } from '../../lib/coreRuntime.ts'
 import {
@@ -134,14 +135,44 @@ export async function requestAssistantReply(
   options: AssistantReplyRequestOptions = {},
   signal?: AbortSignal,
 ) {
+  return runAssistantTurn(settings, history, memoryContext, options, signal,
+    (payload) => window.desktopPet!.completeChat(payload))
+}
+
+async function runAssistantTurn(
+  settings: AppSettings,
+  history: ChatMessage[],
+  memoryContext: MemoryRecallContext,
+  options: AssistantReplyRequestOptions,
+  signal: AbortSignal | undefined,
+  dispatch: (payload: ChatCompletionRequest) => Promise<ChatCompletionResponse>,
+): Promise<AssistantReplyRuntimeResult> {
   const { settings: routedSettings, tier } = applyRoutingToSettings(settings, history)
+
+  // Each provider attempt and tool continuation owns its own IPC request.
+  const send = async (payload: ChatCompletionRequest) => {
+    signal?.throwIfAborted()
+    const bridge = window.desktopPet
+    if (!signal || !bridge?.abortChat) return dispatch(payload)
+    const requestId = crypto.randomUUID()
+    const abort = () => {
+      void bridge.abortChat(requestId).catch(() => createLogger('chat').warn('Cancellation unavailable'))
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      return await dispatch({ ...payload, requestId })
+    } finally {
+      signal.removeEventListener('abort', abort)
+    }
+  }
 
   const initial = await executeChatRequestWithFailover(
     routedSettings,
     history,
     memoryContext,
     options,
-    (payload) => window.desktopPet!.completeChat(payload),
+    send,
+    signal,
   )
 
   // Use the winning candidate's settings for subsequent tool-call rounds.
@@ -154,7 +185,7 @@ export async function requestAssistantReply(
   const finalResponse = await runToolCallLoop(
     initial.response,
     () => buildChatRequestPayload(effectiveSettings, history, memoryContext, options),
-    (payload) => window.desktopPet!.completeChat(payload),
+    send,
     {
       promptModeEnabled: selectToolDeliveryMode(effectiveSettings) === 'prompt',
       settings: effectiveSettings,
@@ -164,6 +195,7 @@ export async function requestAssistantReply(
     },
   )
 
+  signal?.throwIfAborted()
   recordTurnCost({
     providerId: extractProviderId(initial.providerId),
     modelId: effectiveSettings.model,
@@ -185,77 +217,25 @@ export function requestAssistantReplyStreaming(
 ): AbortableChatRequest {
   const abortController = new AbortController()
 
-  if (!window.desktopPet?.completeChatStream) {
-    const request = requestAssistantReply(
-      settings,
-      history,
-      memoryContext,
-      options,
-      abortController.signal,
-    )
-    const wrapped = request.then((result) => {
-      onDelta(result.response.content, true)
-      return result
-    }) as AbortableChatRequest
-    wrapped.abort = async () => {
-      abortController.abort()
-    }
-    return wrapped
+  const { signal } = abortController
+  const stream = window.desktopPet?.completeChatStream
+  const emit = (delta: string, done: boolean) => {
+    if (!signal.aborted) onDelta(delta, done)
   }
 
-  let activeRequest: (Promise<ChatCompletionResponse> & { abort?: () => Promise<void> }) | null = null
+  const turn = runAssistantTurn(settings, history, memoryContext, options, signal, (payload) => {
+    if (!stream) return window.desktopPet!.completeChat(payload)
+    return stream.call(window.desktopPet, payload, emit)
+  })
+  const request = turn.then((result) => {
+    signal.throwIfAborted()
+    if (!stream) emit(result.response.content, true)
+    return result
+  }) as AbortableChatRequest
 
-  const innerRequest = async (): Promise<AssistantReplyRuntimeResult> => {
-    const { settings: routedSettings, tier } = applyRoutingToSettings(settings, history)
-
-    const initial = await executeChatRequestWithFailover(
-      routedSettings,
-      history,
-      memoryContext,
-      options,
-      (payload) => {
-        activeRequest = window.desktopPet!.completeChatStream(payload, onDelta)
-        return activeRequest
-      },
-    )
-
-    const effectiveSettings = initial.settingsPatch
-      ? { ...routedSettings, ...initial.settingsPatch }
-      : routedSettings
-
-    const finalResponse = await runToolCallLoop(
-      initial.response,
-      () => buildChatRequestPayload(effectiveSettings, history, memoryContext, options),
-      (payload) => {
-        activeRequest = window.desktopPet!.completeChatStream(payload, onDelta)
-        return activeRequest
-      },
-      {
-        promptModeEnabled: selectToolDeliveryMode(effectiveSettings) === 'prompt',
-        settings: effectiveSettings,
-        onBuiltInToolResult: options.onBuiltInToolResult,
-        onSetToolEnabled: options.onSetToolEnabled,
-        signal: abortController.signal,
-      },
-    )
-
-    recordTurnCost({
-      providerId: extractProviderId(initial.providerId),
-      modelId: effectiveSettings.model,
-      tier,
-      history,
-      response: finalResponse,
-      requestPayload: initial.requestPayload,
-    })
-
-    return { ...initial, response: finalResponse } satisfies AssistantReplyRuntimeResult
-  }
-
-  const request = innerRequest() as AbortableChatRequest
   request.abort = async () => {
+    if (signal.aborted) return
     abortController.abort()
-    await activeRequest?.abort?.()
   }
-
   return request
 }

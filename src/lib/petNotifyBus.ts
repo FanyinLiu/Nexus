@@ -47,3 +47,47 @@ export function subscribePetNotify(listener: PetNotifyListener): () => void {
     listeners.delete(listener)
   }
 }
+
+// Panel chat and the desktop character live in separate renderer processes.
+// Send only transient animation parameters. Never replay old cues on startup.
+export const MAX_REPLY_CUES = 16
+
+type Cue = Omit<PetPerformanceCue, 'id'>
+
+function animationFields(cues: Cue[]): Cue[] {
+  return cues.slice(0, MAX_REPLY_CUES).flatMap((cue) => {
+    if (!cue || !Number.isFinite(cue.durationMs)) return []
+    const token = <T extends string>(value?: T) =>
+      typeof value === 'string' && /^[a-z][\w-]{0,63}$/i.test(value) ? value : undefined
+    return [{
+      durationMs: Math.max(1, Math.min(10000, cue.durationMs)),
+      gestureName: token(cue.gestureName),
+      motionSlot: token(cue.motionSlot),
+      expressionSlot: token(cue.expressionSlot),
+      accentStyle: token(cue.accentStyle),
+      stageDirection: '',
+    }]
+  })
+}
+
+export function connectDesktopCues(view: 'panel' | 'pet') {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return
+  const channel = new BroadcastChannel('nexus-desktop-cues-v1')
+  if (view === 'pet') {
+    channel.onmessage = ({ data }) => {
+      if (data === null) emitPetNotify({ type: 'performance_cue_clear' })
+      else if (Array.isArray(data)) {
+        emitPetNotify({ type: 'performance_cue_queue', cues: animationFields(data) })
+      }
+    }
+    return () => channel.close()
+  }
+  const unsubscribe = subscribePetNotify((event) => {
+    if (event.type === 'performance_cue_clear') channel.postMessage(null)
+    if (event.type === 'performance_cue_queue') channel.postMessage(animationFields(event.cues ?? []))
+  })
+  return () => {
+    unsubscribe()
+    channel.close()
+  }
+}

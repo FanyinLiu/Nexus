@@ -4,7 +4,7 @@ import {
   saveTextFileWithFallback,
 } from '../../lib/index.ts'
 import { parseChatHistoryArchive, serializeChatHistoryArchive } from '../../features/chat/index.ts'
-import { clearCompactionCache } from '../../features/chat/contextCompaction.ts'
+import { clearCompactionCache } from '../../features/chat/compactionCache.ts'
 import type { Translator } from '../../types/i18n.ts'
 import type { ChatMessage } from '../../types/index.ts'
 import { sanitizeLoadedMessages } from './support.ts'
@@ -33,6 +33,7 @@ export function useChatHistoryArchive({
   setInputValue,
 }: ChatHistoryArchiveDependencies) {
   const replaceChatHistory = useCallback((nextMessages: ChatMessage[]) => {
+    clearCompactionCache()
     messagesRef.current = nextMessages
     setMessages(nextMessages)
     setError(null)
@@ -76,12 +77,6 @@ export function useChatHistoryArchive({
 
   const clearChatHistory = useCallback(async () => {
     replaceChatHistory([])
-    // Invalidate the older-message LLM-summary cache — its key is
-    // hashOlderText(...) of the prior conversation tail, but on a hard
-    // clear the next compaction is logically a fresh start, and we
-    // don't want a stale summary leaking in if the user's first new
-    // message happens to produce the same hash window.
-    clearCompactionCache()
 
     return {
       canceled: false,

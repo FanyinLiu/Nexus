@@ -1,8 +1,6 @@
 // @ts-nocheck
 import { BrowserWindow, dialog, shell } from 'electron'
 import { mainT } from '../mainMessages.js'
-import { searchWeb } from './webSearch.js'
-import { lookupWeatherByLocation } from './weatherTool.js'
 import { normalizeExternalUrl } from './toolRegistryUtils.js'
 import { resolveVaultRefsForSender } from '../services/vaultRefs.js'
 
@@ -60,13 +58,19 @@ const BUILT_IN_TOOL_REGISTRY = Object.freeze({
     label: () => mainT('tool.webSearch.label'),
     riskLevel: 'low',
     secretFields: ['apiKey'],
-    handler: (payload) => searchWeb(payload),
+    handler: async (payload) => {
+      const { searchWeb } = await import('./webSearch.js')
+      return searchWeb(payload)
+    },
   },
   weather_lookup: {
     id: 'weather_lookup',
     label: () => mainT('tool.weatherLookup.label'),
     riskLevel: 'low',
-    handler: (payload) => lookupWeatherByLocation(payload?.location, payload?.fallbackLocation, payload?.locale),
+    handler: async (payload) => {
+      const { lookupWeatherByLocation } = await import('./weatherTool.js')
+      return lookupWeatherByLocation(payload?.location, payload?.fallbackLocation, payload?.locale)
+    },
   },
   open_external_link: {
     id: 'open_external_link',

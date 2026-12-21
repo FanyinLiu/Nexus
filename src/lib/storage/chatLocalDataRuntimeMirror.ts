@@ -94,11 +94,11 @@ export function isChatLocalDataAuthorityActive(): boolean {
 
 export type ChatLocalDataAuthorityReadResult = {
   attempted: boolean
-  sessions: ChatLocalDataRuntimeMirrorSession[] | null
+  sessions: import('../../../shared/chatHistoryView.js').ChatHistoryView[] | null
   reason: string | null
 }
 
-export async function readChatSessionsFromLocalData(): Promise<ChatLocalDataAuthorityReadResult> {
+export async function readChatSessionsFromLocalData(expandedId: string | null): Promise<ChatLocalDataAuthorityReadResult> {
   if (!isChatLocalDataAuthorityActive()) {
     return { attempted: false, sessions: null, reason: 'chat-authority-disabled' }
   }
@@ -109,7 +109,7 @@ export async function readChatSessionsFromLocalData(): Promise<ChatLocalDataAuth
   }
 
   try {
-    const result = await readSessions()
+    const result = await readSessions(expandedId)
     if (!result.ok) {
       return { attempted: true, sessions: null, reason: result.errorKind || result.errorMessage || 'chat-authority-read-failed' }
     }

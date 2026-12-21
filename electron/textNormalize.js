@@ -65,3 +65,22 @@ export function escapeXml(value) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;')
 }
+
+export function buildSearchTokens(query) {
+  const normalized = String(query ?? '')
+    .replace(/(?:歌词|歌詞|lyrics?|lyric)/giu, ' ')
+    .replace(/[《》"'`]/g, ' ')
+
+  const tokens = new Set()
+  for (const piece of normalized.split(/\s+/)) {
+    if (piece.length < 2) continue
+    tokens.add(piece.toLowerCase())
+    if (piece.length >= 4 && /[\u3400-\u9fff]/u.test(piece)) {
+      for (let length = Math.min(6, piece.length - 1); length >= 2; length--) {
+        tokens.add(piece.slice(0, length).toLowerCase())
+        tokens.add(piece.slice(-length).toLowerCase())
+      }
+    }
+  }
+  return [...tokens]
+}

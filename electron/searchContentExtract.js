@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { decodeHtmlEntities, normalizeSearchableText } from './textNormalize.js'
+import { buildSearchTokens, decodeHtmlEntities, normalizeSearchableText } from './textNormalize.js'
 
 const META_DESCRIPTION_PATTERNS = [
   /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"]+)["'][^>]*>/iu,
@@ -13,43 +13,6 @@ const BLOCK_BREAK_PATTERN = /<\/(?:p|div|li|section|article|main|h1|h2|h3|h4|blo
 const BOILERPLATE_TEXT_PATTERN = /(?:contact us|customer service|support|help center|account help|privacy policy|cookie|terms(?: of use| of service)?|all rights reserved|copyright|免责声明|版权声明|展开全部|阅读全文|更多内容|查看原文|查看详情|相关阅读|相关推荐|猜你喜欢|上一篇|下一篇|登录|注册|打开app|下载app|广告|赞助|返回顶部|相关搜索|热门搜索)/iu
 const URLISH_PATTERN = /(?:https?:\/\/|www\.)/iu
 const SEARCH_QUERY_NOISE_PATTERN = /(?:帮我|请|搜索|搜一下|查一下|查询|网页|网页搜索|一下|给我|看看|关于|相关|内容|结果|最新|帮忙)/giu
-
-function buildSearchTokens(query) {
-  const normalized = decodeHtmlEntities(String(query ?? ''))
-    .replace(SEARCH_QUERY_NOISE_PATTERN, ' ')
-    .replace(/(?:歌词|歌詞|lyrics?|lyric)/giu, ' ')
-    .replace(/[《》"'`]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-
-  if (!normalized) {
-    return []
-  }
-
-  const pieces = normalized
-    .split(/\s+/)
-    .map((token) => token.trim())
-    .filter(Boolean)
-
-  const tokens = new Set()
-  for (const piece of pieces) {
-    const compact = piece.replace(/\s+/g, '')
-    if (compact.length >= 2) {
-      tokens.add(compact.toLowerCase())
-    }
-
-    if (/[\u3400-\u9fff]/u.test(piece) && piece.length >= 4) {
-      for (let length = Math.min(6, piece.length); length >= 2; length -= 1) {
-        const head = piece.slice(0, length).trim()
-        const tail = piece.slice(-length).trim()
-        if (head.length >= 2) tokens.add(head.toLowerCase())
-        if (tail.length >= 2) tokens.add(tail.toLowerCase())
-      }
-    }
-  }
-
-  return [...tokens]
-}
 
 function cleanCandidateText(value) {
   return decodeHtmlEntities(String(value ?? ''))
@@ -147,13 +110,7 @@ function isValidCandidateText(text, minLength = 10) {
   return true
 }
 
-function scoreCandidateText(text, query, baseScore = 0) {
-  const normalizedText = normalizeSearchableText(text, { decodeEntities: true })
-  const normalizedQuery = normalizeSearchableText(query, { decodeEntities: true })
-  const compactText = normalizedText.replace(/\s+/g, '')
-  const compactQuery = normalizedQuery.replace(/\s+/g, '')
-  const tokens = buildSearchTokens(query)
-
+function scoreCandidateText(text, normalizedText, compactText, tokens, compactQuery, baseScore) {
   let score = baseScore
   let tokenHitCount = 0
 
@@ -197,64 +154,53 @@ function scoreCandidateText(text, query, baseScore = 0) {
   return score
 }
 
-function extractMetaCandidates(html) {
-  const candidates = []
-
+function* searchCandidates(html) {
   for (const pattern of META_DESCRIPTION_PATTERNS) {
     const match = String(html ?? '').match(pattern)
     const cleaned = cleanCandidateText(match?.[1] ?? '')
     if (cleaned) {
-      candidates.push({ text: cleaned, baseScore: 4 })
+      yield { text: cleaned, baseScore: 4 }
     }
   }
 
-  return candidates
-}
-
-function extractBodyCandidates(html) {
-  const sanitized = sanitizeHtmlForTextExtraction(html)
-  const preserved = stripHtmlTagsPreserveNewlines(sanitized)
-
-  return preserved
-    .split(/\n+/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((text) => ({ text, baseScore: 0 }))
+  const body = stripHtmlTagsPreserveNewlines(sanitizeHtmlForTextExtraction(html))
+  for (const line of body.matchAll(/[^\n]+/g)) {
+    const text = line[0].trim()
+    if (text) yield { text, baseScore: 0 }
+  }
 }
 
 export function extractRelevantSegmentsFromHtml(html, query, options = {}) {
-  const maxSegments = Math.max(1, Math.min(Number(options.maxSegments) || 3, 6))
-  const rankedCandidates = []
+  const maxSegments = Math.max(1, Math.min(Math.floor(Number(options.maxSegments) || 3), 6))
+  const decoded = decodeHtmlEntities(query)
+  const tokens = buildSearchTokens(decoded.replace(SEARCH_QUERY_NOISE_PATTERN, ' '))
+  const compactQuery = normalizeSearchableText(decoded).replace(/\s+/g, '')
+  const best = []
   const seen = new Set()
 
-  for (const candidate of [...extractMetaCandidates(html), ...extractBodyCandidates(html)]) {
+  for (const candidate of searchCandidates(html)) {
     for (const part of splitLongCandidate(candidate.text)) {
       const cleaned = cleanCandidateText(part)
       if (!isValidCandidateText(cleaned, 10)) {
         continue
       }
 
-      const normalizedKey = normalizeSearchableText(cleaned, { decodeEntities: true }).replace(/\s+/g, '')
-      if (!normalizedKey || seen.has(normalizedKey)) {
-        continue
-      }
+      const normalized = normalizeSearchableText(cleaned, { decodeEntities: true })
+      const key = normalized.replace(/\s+/g, '')
+      if (!key || seen.has(key)) continue
+      seen.add(key)
 
-      seen.add(normalizedKey)
-      rankedCandidates.push({
-        text: cleaned,
-        score: scoreCandidateText(cleaned, query, candidate.baseScore),
-        order: rankedCandidates.length,
-      })
+      // At most six results, with earlier candidates winning ties.
+      const score = scoreCandidateText(cleaned, normalized, key, tokens, compactQuery, candidate.baseScore)
+      let index = best.length
+      while (index && best[index - 1].score < score) index--
+      if (index >= maxSegments) continue
+      if (best.length === maxSegments) best.pop()
+      best.splice(index, 0, { text: cleaned, score })
     }
   }
 
-  const selected = rankedCandidates
-    .sort((left, right) => right.score - left.score || left.order - right.order)
-    .filter((candidate, index) => candidate.score > -5 || index < 2)
-    .slice(0, maxSegments)
-    .map((candidate) => candidate.text)
-
-  return selected
+  return best.filter((item, i) => i < 2 || item.score > -5).map(item => item.text)
 }
 
 export function extractPagePreviewFromHtml(html, query, options = {}) {

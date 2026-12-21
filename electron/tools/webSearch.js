@@ -17,7 +17,7 @@ import {
   shouldFetchSearchPreviews,
 } from '../webSearchSignals.js'
 import { runWebSearchWithProviders } from '../webSearchRuntime.js'
-import { decodeHtmlEntities, normalizeSearchableText } from '../textNormalize.js'
+import { buildSearchTokens, decodeHtmlEntities, normalizeSearchableText } from '../textNormalize.js'
 
 const TOOL_SEARCH_TIMEOUT_MS = 12_000
 const SEARCH_PREVIEW_MAX_REDIRECTS = 4
@@ -34,42 +34,6 @@ function getXmlTagValue(block, tagName) {
 
 function isLyricsLikeSearchQuery(query) {
   return /(?:歌词|歌詞|lyrics?|lyric)/iu.test(String(query ?? ''))
-}
-
-function buildSearchTokens(query) {
-  const normalized = String(query ?? '')
-    .replace(/(?:歌词|歌詞|lyrics?|lyric)/giu, ' ')
-    .replace(/[《》"'`]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-
-  if (!normalized) {
-    return []
-  }
-
-  const pieces = normalized
-    .split(/\s+/)
-    .map((token) => token.trim())
-    .filter(Boolean)
-
-  const tokens = new Set()
-  for (const piece of pieces) {
-    const compact = piece.replace(/\s+/g, '')
-    if (compact.length >= 2) {
-      tokens.add(compact.toLowerCase())
-    }
-
-    if (/[\u3400-\u9fff]/u.test(piece) && piece.length >= 4) {
-      for (let length = Math.min(6, piece.length); length >= 2; length -= 1) {
-        const head = piece.slice(0, length).trim()
-        const tail = piece.slice(-length).trim()
-        if (head.length >= 2) tokens.add(head.toLowerCase())
-        if (tail.length >= 2) tokens.add(tail.toLowerCase())
-      }
-    }
-  }
-
-  return [...tokens]
 }
 
 function extractLyricsTopic(query) {
@@ -125,12 +89,6 @@ function scoreSearchResultItem(item, query, options = {}) {
   const isLyricsQuery = isLyricsLikeSearchQuery(query)
   const queryFacet = detectQueryFacet(options.facet || query)
   const tokens = buildSearchTokens(query)
-  const hasTokenHit = tokens.some((token) => (
-    normalizedTitle.includes(token)
-    || normalizedSnippet.includes(token)
-    || normalizedUrl.includes(token)
-  ))
-
   let score = 0
 
   for (const token of tokens) {
@@ -140,6 +98,7 @@ function scoreSearchResultItem(item, query, options = {}) {
     if (normalizedUrl.includes(token)) score += 0.75
   }
 
+  const hasTokenHit = score > 0
   if (compactQuery && normalizedTitle.replace(/\s+/g, '').includes(compactQuery)) {
     score += 8
   }

@@ -276,14 +276,7 @@ function resolveResponseToolCalls(
     return { toolCalls: [], cleanedContent: response.content ?? '' }
   }
 
-  const extracted = extractPromptModeToolCalls(response.content)
-  if (!extracted.toolCalls.length) {
-    return { toolCalls: [], cleanedContent: response.content }
-  }
-  return {
-    toolCalls: extracted.toolCalls,
-    cleanedContent: extracted.cleanedContent,
-  }
+  return extractPromptModeToolCalls(response.content)
 }
 
 // Model-facing directive (English, like the other built-in tool messages) used
@@ -386,12 +379,20 @@ export async function runToolCallLoop(
   options: RunToolCallLoopOptions = {},
 ): Promise<ChatCompletionResponse> {
   const promptModeEnabled = options.promptModeEnabled === true
+  if (!initialResponse.tool_calls?.length && !promptModeEnabled) return initialResponse
+  let response = initialResponse
+  let resolved = resolveResponseToolCalls(response, promptModeEnabled)
+  if (!resolved.toolCalls.length) {
+    return promptModeEnabled && response.content !== resolved.cleanedContent
+      ? { ...response, content: resolved.cleanedContent }
+      : response
+  }
+
   const settings = options.settings ?? null
   const builtInCallbacks: BuiltInToolExecutionCallbacks = {
     onBuiltInToolResult: options.onBuiltInToolResult,
     onSetToolEnabled: options.onSetToolEnabled,
   }
-  let response = initialResponse
   let round = 0
   let lastContinuationPayload: ChatCompletionRequest | null = null
   const executedToolCallSignatures = new Set<string>()
@@ -401,20 +402,10 @@ export async function runToolCallLoop(
   // without round N's tool calls and results.
   const toolConversationTail: ChatCompletionRequest['messages'] = []
 
-  while (round < MAX_TOOL_CALL_ROUNDS) {
+  while (resolved.toolCalls.length && round < MAX_TOOL_CALL_ROUNDS) {
     if (options.signal?.aborted) {
       break
     }
-    const resolved = resolveResponseToolCalls(response, promptModeEnabled)
-    if (!resolved.toolCalls.length) {
-      // Strip prompt-mode markers from the final response even when no tool
-      // calls were extracted, in case the model emitted a malformed marker.
-      if (promptModeEnabled && response.content !== resolved.cleanedContent) {
-        response = { ...response, content: resolved.cleanedContent }
-      }
-      break
-    }
-
     round++
     const { toolCalls, cleanedContent } = resolved
     const executableToolCalls = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND)
@@ -462,6 +453,7 @@ export async function runToolCallLoop(
       })
     }
 
+    if (options.signal?.aborted) break
     const payload = await rebuildPayload()
     payload.messages.push(...toolConversationTail)
 
@@ -471,21 +463,25 @@ export async function runToolCallLoop(
 
     lastContinuationPayload = payload
     response = await executeContinuation(payload)
+    resolved = resolveResponseToolCalls(response, promptModeEnabled)
   }
 
-  const overLimit = resolveResponseToolCalls(response, promptModeEnabled)
-  if (overLimit.toolCalls.length) {
-    // The model still wants tools after the round budget. Rather than dump a
-    // robotic "I stopped to avoid a loop" message, make ONE final call with the
-    // tools removed so the model must reply in natural language — answering with
-    // what it has, or asking the user for the one missing detail (e.g. a city).
-    const finalAnswer = await requestFinalAnswerWithoutTools(
-      lastContinuationPayload,
-      executeContinuation,
-      promptModeEnabled,
-    )
-    response = finalAnswer ?? buildToolCallLimitResponse(response, overLimit.cleanedContent)
+  if (!resolved.toolCalls.length) {
+    return promptModeEnabled && response.content !== resolved.cleanedContent
+      ? { ...response, content: resolved.cleanedContent }
+      : response
   }
+
+  // The model still wants tools after the round budget. Rather than dump a
+  // robotic "I stopped to avoid a loop" message, make ONE final call with the
+  // tools removed so the model must reply in natural language — answering with
+  // what it has, or asking the user for the one missing detail (e.g. a city).
+  const finalAnswer = await requestFinalAnswerWithoutTools(
+    options.signal?.aborted ? null : lastContinuationPayload,
+    executeContinuation,
+    promptModeEnabled,
+  )
+  response = finalAnswer ?? buildToolCallLimitResponse(response, resolved.cleanedContent)
 
   // Final pass: ensure prompt-mode markers in the terminal response are also
   // stripped so the UI/TTS layer never sees `<tool_call>...` text.

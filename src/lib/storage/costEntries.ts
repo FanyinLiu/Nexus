@@ -1,4 +1,5 @@
 import {
+  type CostTracker,
   normalizeBudgetConfig,
   normalizeCostEntries,
 } from '../../core/budget/CostTracker.ts'
@@ -13,23 +14,20 @@ import {
 
 const MAX_STORED_ENTRIES = 2000
 
-function capStoredEntries(entries: CostEntry[]): CostEntry[] {
-  return entries.length > MAX_STORED_ENTRIES
-    ? entries.slice(entries.length - MAX_STORED_ENTRIES)
-    : entries
-}
-
 export function loadCostEntries(): CostEntry[] {
   const raw = readJson<unknown>(COST_ENTRIES_STORAGE_KEY, [])
-  const normalized = capStoredEntries(normalizeCostEntries(raw))
+  const normalized = normalizeCostEntries(raw, MAX_STORED_ENTRIES)
   if (JSON.stringify(raw) !== JSON.stringify(normalized)) {
     writeJson(COST_ENTRIES_STORAGE_KEY, normalized)
   }
   return normalized
 }
 
-export function persistCostEntries(entries: CostEntry[]): void {
-  writeJsonDebounced(COST_ENTRIES_STORAGE_KEY, capStoredEntries(normalizeCostEntries(entries)), 800)
+export function persistCostEntries(entries: CostEntry[] | CostTracker): void {
+  const snapshot = Array.isArray(entries)
+    ? normalizeCostEntries(entries, MAX_STORED_ENTRIES)
+    : entries.normalizedSnapshot(MAX_STORED_ENTRIES)
+  writeJsonDebounced(COST_ENTRIES_STORAGE_KEY, snapshot, 800)
 }
 
 export function loadBudgetConfig(): BudgetConfig {
