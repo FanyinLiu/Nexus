@@ -16,7 +16,7 @@
     "doctor": "node scripts/nexus-doctor.mjs",
     "verify:first-run": "node scripts/verify-first-run.mjs",
     "message:send": "node scripts/send-message-webhook.mjs",
-    "setup": "npm install && npm run build && node scripts/download-models.mjs",
+    "setup": "npm install && node scripts/download-models.mjs && npm run build",
     "dev": "vite",
     "electron:dev": "node scripts/electron-dev.mjs",
     "build": "node scripts/build.mjs",

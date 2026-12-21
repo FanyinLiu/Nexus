@@ -89,3 +89,12 @@ existing `dist/vendor/ort/` copy.
 
 Copyright (c) Microsoft Corporation. All rights reserved. Licensed under the MIT
 License: https://github.com/microsoft/onnxruntime/blob/main/LICENSE
+
+## Screen text recognition
+
+Nexus uses [Tesseract.js](https://github.com/naptha/tesseract.js) and
+[Tesseract.js-core](https://github.com/naptha/tesseract.js-core) with the
+English and Simplified Chinese models from
+[tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast/tree/87416418657359cb625c412a48b6e1d6d41c29bd).
+The language files are gzip-compressed during setup. The Apache 2.0 licenses
+and worker notices accompany the files under vendor/tesseract and vendor/tessdata.

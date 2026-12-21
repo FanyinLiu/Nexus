@@ -49,17 +49,17 @@ else
   echo "       修复提示: rm -rf node_modules package-lock.json && npm install"
 fi
 
-# ── 第2步：构建项目 ──
+# ── 第2步：下载语音模型 ──
 echo
-echo "[2/4] 构建项目..."
-npm run build
-echo "[完成] 构建成功"
-
-# ── 第3步：下载语音模型 ──
-echo
-echo "[3/4] 下载语音模型..."
+echo "[2/4] 下载语音模型..."
 node scripts/download-models.mjs
 echo "[完成] 模型下载完成"
+
+# ── 第3步：构建项目 ──
+echo
+echo "[3/4] 构建项目..."
+npm run build
+echo "[完成] 构建成功"
 
 # ── 第4步：Python 依赖（可选） ──
 echo

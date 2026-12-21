@@ -1,3 +1,4 @@
+import { createIdleResource } from '../../lib/idleResource.ts'
 import { shouldSkipOcrForFrame } from './frameTextHeuristic.ts'
 
 type ScreenOcrWorker = {
@@ -12,12 +13,10 @@ type ScreenOcrWorker = {
 
 const DEFAULT_SCREEN_OCR_LANGUAGE = 'chi_sim+eng'
 const SCREEN_OCR_WORKER_PATH = '/vendor/tesseract/worker.min.js'
-const SCREEN_OCR_CORE_PATH = '/vendor/tesseract-core'
+const SCREEN_OCR_CORE_PATH = '/vendor/tesseract/core.wasm.js'
 const SCREEN_OCR_LANG_PATH = '/vendor/tessdata'
 
-let cachedWorker: ScreenOcrWorker | null = null
-let cachedWorkerLanguage = ''
-let cachedWorkerPromise: Promise<ScreenOcrWorker> | null = null
+const screenOcr = createIdleResource(createScreenOcrWorker, worker => worker.terminate(), 60_000)
 
 function resolveAssetUrl(relativePath: string) {
   return new URL(relativePath, window.location.origin).toString()
@@ -40,6 +39,18 @@ function normalizeOcrText(text: string) {
 }
 
 async function createScreenOcrWorker(language: string): Promise<ScreenOcrWorker> {
+  // Tesseract 7 can leave initialization pending for an absent language.
+  // Check optional local packs before creating a worker.
+  const languages = language.split('+')
+  for (const code of languages) {
+    if (code === 'eng' || code === 'chi_sim') continue
+    if (!/^[a-z0-9_]+$/.test(code)) throw new Error('Invalid OCR language code')
+    const url = resolveAssetUrl(`${SCREEN_OCR_LANG_PATH}/${code}.traineddata.gz`)
+    const response = await fetch(url, { method: 'HEAD' })
+    if (!response.ok || response.headers.get('content-type')?.includes('text/html')) {
+      throw new Error('Local OCR language unavailable')
+    }
+  }
   const { createWorker } = await import('tesseract.js')
 
   const worker = await createWorker(language, 1, {
@@ -47,51 +58,23 @@ async function createScreenOcrWorker(language: string): Promise<ScreenOcrWorker>
     corePath: resolveAssetUrl(SCREEN_OCR_CORE_PATH),
     langPath: resolveAssetUrl(SCREEN_OCR_LANG_PATH),
     gzip: true,
+    // The app already ships verified files. Avoid a second, stale IndexedDB copy.
+    cacheMethod: 'none',
     workerBlobURL: false,
     logger: () => undefined,
     errorHandler: () => undefined,
   })
 
-  await worker.setParameters({
-    preserve_interword_spaces: '1',
-    user_defined_dpi: '144',
-  })
-
-  return worker as ScreenOcrWorker
-}
-
-async function ensureScreenOcrWorker(language: string) {
-  const normalizedLanguage = normalizeScreenOcrLanguage(language)
-
-  if (cachedWorker && cachedWorkerLanguage === normalizedLanguage) {
-    return cachedWorker
-  }
-
-  if (cachedWorkerPromise && cachedWorkerLanguage === normalizedLanguage) {
-    return cachedWorkerPromise
-  }
-
-  const previousWorker = cachedWorker
-  cachedWorker = null
-  cachedWorkerLanguage = normalizedLanguage
-
-  if (previousWorker) {
-    previousWorker.terminate().catch(() => undefined)
-  }
-
-  cachedWorkerPromise = createScreenOcrWorker(normalizedLanguage)
-    .then((worker) => {
-      cachedWorker = worker
-      cachedWorkerPromise = null
-      return worker
+  try {
+    await worker.setParameters({
+      preserve_interword_spaces: '1',
+      user_defined_dpi: '144',
     })
-    .catch((error) => {
-      cachedWorkerLanguage = ''
-      cachedWorkerPromise = null
-      throw error
-    })
-
-  return cachedWorkerPromise
+    return worker as ScreenOcrWorker
+  } catch (error) {
+    await worker.terminate().catch(() => undefined)
+    throw error
+  }
 }
 
 export async function recognizeScreenText(imageDataUrl: string, language = DEFAULT_SCREEN_OCR_LANGUAGE) {
@@ -103,18 +86,10 @@ export async function recognizeScreenText(imageDataUrl: string, language = DEFAU
   // that can't be analysed falls through to a real recognition pass.
   if (await shouldSkipOcrForFrame(normalizedImageDataUrl)) return ''
 
-  const worker = await ensureScreenOcrWorker(language)
-  const result = await worker.recognize(normalizedImageDataUrl)
-  return normalizeOcrText(result?.data?.text ?? '')
+  return screenOcr.run(normalizeScreenOcrLanguage(language), async worker => {
+    const result = await worker.recognize(normalizedImageDataUrl)
+    return normalizeOcrText(result?.data?.text ?? '')
+  })
 }
 
-export async function disposeScreenOcrWorker() {
-  const worker = cachedWorker
-  cachedWorker = null
-  cachedWorkerLanguage = ''
-  cachedWorkerPromise = null
-
-  if (worker) {
-    await worker.terminate().catch(() => undefined)
-  }
-}
+export const disposeScreenOcrWorker = screenOcr.dispose

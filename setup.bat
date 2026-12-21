@@ -38,9 +38,17 @@ if %errorlevel% neq 0 (
 )
 echo [完成] 依赖安装成功
 
-:: 第2步：构建项目
+:: 第2步：下载语音模型（使用跨平台脚本）
 echo.
-echo [2/5] 构建项目...
+echo [2/5] 下载语音模型...
+call node scripts/download-models.mjs
+if %errorlevel% neq 0 (
+    echo [警告] 部分模型下载失败，相关功能将不可用
+)
+
+:: 第3步：构建项目
+echo.
+echo [3/5] 构建项目...
 call npm run build
 if %errorlevel% neq 0 (
     echo [错误] 构建失败
@@ -48,14 +56,6 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 echo [完成] 构建成功
-
-:: 第3步：下载语音模型（使用跨平台脚本）
-echo.
-echo [3/5] 下载语音模型...
-call node scripts/download-models.mjs
-if %errorlevel% neq 0 (
-    echo [警告] 部分模型下载失败，相关功能将不可用
-)
 
 :: 第4步：Python 依赖（可选，用于 OmniVoice TTS 和 GLM-ASR）
 echo.

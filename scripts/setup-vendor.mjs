@@ -1,9 +1,11 @@
 /**
  * setup-vendor.mjs
- * Copies Live2D vendor files from node_modules and downloads Cubism Core.
+ * Stages local renderer runtimes and verifies downloaded models and Cubism Core.
  * Run automatically via postinstall, or manually: node scripts/setup-vendor.mjs
  */
 
+import { gzipSync, gunzipSync } from 'node:zlib'
+import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createWriteStream } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -185,10 +187,65 @@ function verifyExistingCubismCore(destPath) {
   }
 }
 
+// Desktop Chromium supports WASM SIMD. Only ship the LSTM build used by
+// createWorker with OEM 1, and keep language downloads out of the renderer.
+async function setupScreenOcr() {
+  const dir = join(vendorDir, 'tesseract')
+  mkdirSync(dir, { recursive: true })
+  // Prefer the private copy when npm cannot hoist the worker's companion runtime.
+  const nested = join('tesseract.js', 'node_modules', 'tesseract.js-core')
+  const core = existsSync(join(root, 'node_modules', nested)) ? nested : 'tesseract.js-core'
+  for (const [source, name] of [
+    ['tesseract.js/dist/worker.min.js', 'worker.min.js'],
+    ['tesseract.js/dist/worker.min.js.LICENSE.txt', 'worker.min.js.LICENSE.txt'],
+    ['tesseract.js/LICENSE.md', 'LICENSE.md'],
+    [join(core, 'tesseract-core-simd-lstm.wasm.js'), 'core.wasm.js'],
+    [join(core, 'LICENSE'), 'LICENSE-core.txt'],
+  ]) {
+    const src = resolve(root, 'node_modules', source)
+    if (!existsSync(src)) throw new Error('Missing OCR asset ' + name)
+    copyFileIfChanged(src, join(dir, name), 'tesseract/' + name)
+  }
+
+  const revision = '87416418657359cb625c412a48b6e1d6d41c29bd'
+  const base = 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/' + revision
+  const data = join(vendorDir, 'tessdata')
+  mkdirSync(data, { recursive: true })
+  for (const [name, digest] of Object.entries({
+    'eng.traineddata': '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2',
+    'chi_sim.traineddata': 'a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730',
+    LICENSE: 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30',
+  })) {
+    const compress = name.endsWith('.traineddata')
+    const target = join(data, compress ? name + '.gz' : name)
+    const valid = bytes => createHash('sha256').update(bytes).digest('hex') === digest
+    if (existsSync(target)) {
+      const bytes = readFileSync(target)
+      try {
+        if (valid(compress ? gunzipSync(bytes, { maxOutputLength: 8 * 1024 * 1024 }) : bytes)) continue
+      } catch {
+        // A truncated archive needs a fresh verified copy.
+      }
+    }
+    const temp = target + '.' + process.pid + '.tmp'
+    try {
+      await downloadHttpsFile(base + '/' + name, temp)
+      const bytes = readFileSync(temp)
+      if (!valid(bytes)) throw new Error('OCR asset checksum mismatch for ' + name)
+      if (compress) writeFileSync(temp, gzipSync(bytes))
+      renameSync(temp, target)
+    } finally {
+      if (existsSync(temp)) unlinkSync(temp)
+    }
+  }
+}
+
 async function main() {
   if (!existsSync(vendorDir)) {
     mkdirSync(vendorDir, { recursive: true })
   }
+
+  await setupScreenOcr()
 
   const ortDir = join(vendorDir, 'ort')
   if (!existsSync(ortDir)) {
