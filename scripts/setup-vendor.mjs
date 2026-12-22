@@ -104,7 +104,7 @@ function copyOrtFiles(sourceDir, files, label) {
  * @param {number} [redirectsLeft]
  * @returns {Promise<void>}
  */
-function downloadHttpsFile(url, destPath, redirectsLeft = MAX_REDIRECTS) {
+function downloadHttpsFile(url, destPath, redirectsLeft = MAX_REDIRECTS, signal) {
   return new Promise((resolveDownload, rejectDownload) => {
     let parsed
     try {
@@ -118,7 +118,7 @@ function downloadHttpsFile(url, destPath, redirectsLeft = MAX_REDIRECTS) {
       return
     }
 
-    const request = get(parsed, (response) => {
+    const request = get(parsed, { signal }, (response) => {
       const status = response.statusCode ?? 0
       if (status >= 300 && status < 400) {
         response.resume()
@@ -142,7 +142,7 @@ function downloadHttpsFile(url, destPath, redirectsLeft = MAX_REDIRECTS) {
           rejectDownload(new Error(`vendor download redirect must stay on HTTPS: ${next.toString()}`))
           return
         }
-        downloadHttpsFile(next.toString(), destPath, redirectsLeft - 1).then(resolveDownload, rejectDownload)
+        downloadHttpsFile(next.toString(), destPath, redirectsLeft - 1, signal).then(resolveDownload, rejectDownload)
         return
       }
 
@@ -189,9 +189,9 @@ function verifyExistingCubismCore(destPath) {
 
 // Desktop Chromium supports WASM SIMD. Only ship the LSTM build used by
 // createWorker with OEM 1, and keep language downloads out of the renderer.
-async function setupScreenOcr() {
-  const dir = join(vendorDir, 'tesseract')
-  mkdirSync(dir, { recursive: true })
+export async function setupScreenOcr({ verifyDir, optional = false } = {}) {
+  const dir = join(verifyDir ?? vendorDir, 'tesseract')
+  if (!verifyDir) mkdirSync(dir, { recursive: true })
   // Prefer the private copy when npm cannot hoist the worker's companion runtime.
   const nested = join('tesseract.js', 'node_modules', 'tesseract.js-core')
   const core = existsSync(join(root, 'node_modules', nested)) ? nested : 'tesseract.js-core'
@@ -204,13 +204,16 @@ async function setupScreenOcr() {
   ]) {
     const src = resolve(root, 'node_modules', source)
     if (!existsSync(src)) throw new Error('Missing OCR asset ' + name)
-    copyFileIfChanged(src, join(dir, name), 'tesseract/' + name)
+    if (verifyDir) {
+      if (!readFileSync(src).equals(readFileSync(join(dir, name)))) throw new Error('Invalid bundled OCR asset ' + name)
+    } else copyFileIfChanged(src, join(dir, name), 'tesseract/' + name)
   }
 
   const revision = '87416418657359cb625c412a48b6e1d6d41c29bd'
   const base = 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/' + revision
-  const data = join(vendorDir, 'tessdata')
-  mkdirSync(data, { recursive: true })
+  const data = join(verifyDir ?? vendorDir, 'tessdata')
+  if (!verifyDir) mkdirSync(data, { recursive: true })
+  const signal = AbortSignal.timeout(optional ? 15_000 : 120_000)
   for (const [name, digest] of Object.entries({
     'eng.traineddata': '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2',
     'chi_sim.traineddata': 'a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730',
@@ -227,13 +230,18 @@ async function setupScreenOcr() {
         // A truncated archive needs a fresh verified copy.
       }
     }
+    if (verifyDir) throw new Error('Missing or invalid OCR asset ' + name + '. Run npm run setup:ocr and rebuild.')
+    if (existsSync(target)) unlinkSync(target)
     const temp = target + '.' + process.pid + '.tmp'
     try {
-      await downloadHttpsFile(base + '/' + name, temp)
+      await downloadHttpsFile(base + '/' + name, temp, MAX_REDIRECTS, signal)
       const bytes = readFileSync(temp)
       if (!valid(bytes)) throw new Error('OCR asset checksum mismatch for ' + name)
       if (compress) writeFileSync(temp, gzipSync(bytes))
       renameSync(temp, target)
+    } catch (error) {
+      if (!optional) throw error
+      console.warn('[vendor] OCR unavailable: ' + name + '. Retry with npm run setup:ocr. ' + error.message)
     } finally {
       if (existsSync(temp)) unlinkSync(temp)
     }
@@ -245,7 +253,8 @@ async function main() {
     mkdirSync(vendorDir, { recursive: true })
   }
 
-  await setupScreenOcr()
+  await setupScreenOcr({ optional: process.argv.includes('--optional-ocr') })
+  if (process.argv.includes('--ocr-only')) return
 
   const ortDir = join(vendorDir, 'ort')
   if (!existsSync(ortDir)) {
