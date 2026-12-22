@@ -1,5 +1,5 @@
 // Optional native bindings and dictionaries stay out of the startup path.
-// Cache missing dependencies too, so repeated status checks log only once.
+// Retry missing bindings on demand after a short cooldown. No polling timer.
 import { createRequire } from 'node:module'
 import { createLogger } from '../logger.js'
 
@@ -10,13 +10,15 @@ const log = createLogger('voice.local')
 function optional(name, load) {
   /** @type {T | null | undefined} */
   let cached
+  let retryAt = 0
   return () => {
-    if (cached === undefined) {
+    if (cached === undefined || (cached === null && Date.now() >= retryAt)) {
       try {
         cached = load()
       } catch {
+        retryAt = Date.now() + 5_000
+        if (cached === undefined) log.warn(name + ' is not installed or failed to load.')
         cached = null
-        log.warn(name + ' is not installed or failed to load.')
       }
     }
     return cached
