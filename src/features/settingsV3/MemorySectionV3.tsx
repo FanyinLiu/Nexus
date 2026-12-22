@@ -153,6 +153,24 @@ export const MemorySectionV3 = memo(function MemorySectionV3({
 }: MemorySectionV3Props) {
   const ti = (key: TranslationKey, params?: Parameters<typeof pickTranslatedUiText>[2]) =>
     pickTranslatedUiText(uiLanguage, key, params)
+  const [ocrMissing, setOcrMissing] = useState(false)
+  useEffect(() => {
+    if (!draft.contextAwarenessEnabled || !draft.screenContextEnabled) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(async () => {
+      try {
+        const { checkScreenOcrLanguages } = await import('../vision/ocrWorker.ts')
+        await checkScreenOcrLanguages(draft.screenOcrLanguage, controller.signal)
+        if (!controller.signal.aborted) setOcrMissing(false)
+      } catch {
+        if (!controller.signal.aborted) setOcrMissing(true)
+      }
+    }, 300)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [draft.contextAwarenessEnabled, draft.screenContextEnabled, draft.screenOcrLanguage])
   const [manualMemory, setManualMemory] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingContent, setEditingContent] = useState('')
@@ -495,7 +513,7 @@ export const MemorySectionV3 = memo(function MemorySectionV3({
         ))}
         {draft.contextAwarenessEnabled && draft.screenContextEnabled ? (
           <>
-            <SettingsV3Field label={ti('settings.memory.context.ocr_language')}>
+            <SettingsV3Field label={ti('settings.memory.context.ocr_language')} hint={ocrMissing ? ti('settings.memory.context.ocr_missing') : undefined}>
               <input value={draft.screenOcrLanguage} onChange={(event) => setDraft((previous) => ({ ...previous, screenOcrLanguage: event.target.value }))} />
             </SettingsV3Field>
             <SettingsV3Row label={ti('settings.memory.context.vlm_enable')} hint={ti('settings.memory.context.vlm_note')}>

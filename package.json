@@ -10,7 +10,8 @@
   "type": "module",
   "main": "electron/main.js",
   "scripts": {
-    "postinstall": "node scripts/setup-vendor.mjs && node scripts/typescript-classic-shim.mjs && node scripts/ensure-uiohook-prebuild-names.mjs",
+    "setup:ocr": "node scripts/setup-vendor.mjs --ocr-only",
+    "postinstall": "node scripts/setup-vendor.mjs --optional-ocr && node scripts/typescript-classic-shim.mjs && node scripts/ensure-uiohook-prebuild-names.mjs",
     "download-models": "node scripts/download-models.mjs",
     "download-models:lite": "node scripts/download-models.mjs --skip-asr",
     "doctor": "node scripts/nexus-doctor.mjs",
@@ -228,6 +229,7 @@
       "!**/onnxruntime-web/dist/ort.webgl.*",
       "!**/onnxruntime-web/dist/ort.webgpu.*"
     ],
+    "beforePack": "scripts/verify-ocr.cjs",
     "afterPack": "scripts/strip-uiohook-prebuild-aliases.cjs",
     "asarUnpack": [
       "node_modules/sherpa-onnx-node/**",

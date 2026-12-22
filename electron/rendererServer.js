@@ -216,7 +216,7 @@ export async function ensureRendererServer() {
           }
         }
 
-        const content = await fs.readFile(filePath)
+        const content = request.method === 'HEAD' ? undefined : await fs.readFile(filePath)
         const isHashedAsset = /[-_.][a-zA-Z0-9]{7,}\.(js|css|wasm)$/.test(filePath)
         const headers = {
           'Access-Control-Allow-Origin': getAssetAccessControlOrigin(request),

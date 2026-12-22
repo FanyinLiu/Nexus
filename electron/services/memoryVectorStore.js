@@ -263,7 +263,9 @@ function getLogAppendBuffer() {
       append: async (chunk) => {
         if (_logCleanup) await _logCleanup.catch(() => {})
         await mkdir(path.dirname(getLogPath()), { recursive: true })
-        await appendFile(getLogPath(), chunk, 'utf8')
+        // A crash can leave an incomplete last line. Isolate the next batch
+        // so replay can skip the damaged record without losing a new edit.
+        await appendFile(getLogPath(), '\n' + chunk, 'utf8')
       },
     })
   }

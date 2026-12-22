@@ -130,6 +130,8 @@ test('settings IPC derives Pet origin and closes through the main-process return
   const panelManager = creation.slice(creation.indexOf('export function createPanelWindow'))
   const hideHandler = sliceBetween(panelManager, "win.on('hide', () => {", "win.on('close', (event) => {")
   const restore = sliceBetween(creation, 'export function restorePetAfterPanel', 'export function createPanelWindow')
+  assert.ok(restore.indexOf('settingsReturnFocus.isPending()') < restore.indexOf('const pet = getMainWindow()'))
+  assert.match(restore, /if \(app\.isQuitting\) return/)
   assert.match(hideHandler, /restorePetAfterPanel\(\)/)
   assert.match(restore, /if \(settingsReturnFocus\.isPending\(\)\)[\s\S]*settingsReturnFocus\.consume\(\)\s*return/)
   assert.match(restore, /if \(pet && !pet\.isDestroyed\(\) && getPetHiddenForPanel\(\)\) \{\s*_setPetHiddenForPanel\(false\)\s*pet\.showInactive\(\)/)

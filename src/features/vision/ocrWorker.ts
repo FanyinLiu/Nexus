@@ -38,19 +38,22 @@ function normalizeOcrText(text: string) {
     .trim()
 }
 
-async function createScreenOcrWorker(language: string): Promise<ScreenOcrWorker> {
+export async function checkScreenOcrLanguages(language: string, signal?: AbortSignal) {
   // Tesseract 7 can leave initialization pending for an absent language.
   // Check optional local packs before creating a worker.
-  const languages = language.split('+')
+  const languages = normalizeScreenOcrLanguage(language).split('+')
   for (const code of languages) {
-    if (code === 'eng' || code === 'chi_sim') continue
     if (!/^[a-z0-9_]+$/.test(code)) throw new Error('Invalid OCR language code')
     const url = resolveAssetUrl(`${SCREEN_OCR_LANG_PATH}/${code}.traineddata.gz`)
-    const response = await fetch(url, { method: 'HEAD' })
+    const response = await fetch(url, { method: 'HEAD', signal })
     if (!response.ok || response.headers.get('content-type')?.includes('text/html')) {
-      throw new Error('Local OCR language unavailable')
+      throw new Error('Local OCR language unavailable. Run npm run setup:ocr and rebuild.')
     }
   }
+}
+
+async function createScreenOcrWorker(language: string): Promise<ScreenOcrWorker> {
+  await checkScreenOcrLanguages(language)
   const { createWorker } = await import('tesseract.js')
 
   const worker = await createWorker(language, 1, {

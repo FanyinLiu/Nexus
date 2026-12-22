@@ -316,6 +316,8 @@ Nexus 仍在活跃开发，更适合愿意测试本地 AI 桌面伙伴、能接�
 - npm 10+
 - 已安装 Ollama 并至少准备一个本地模型，或准备可用的 DeepSeek API Key
 
+安装时如果无法下载 OCR 语言包，其他功能仍可继续安装。网络恢复后运行 `npm run setup:ocr` 补齐中英文语言包，再运行 `npm run build`。打包前会校验 OCR 资源，缺失或损坏时会停止打包。Cubism Core 仍需通过原有的下载和完整性检查。
+
 只看前端网页预览：
 
 ```bash

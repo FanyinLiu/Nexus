@@ -134,9 +134,42 @@ export function inferSessionTitle(messages: ChatMessage[]): string | undefined {
   return text.length > 60 ? `${text.slice(0, 60)}…` : text
 }
 
+// Compare the version observed at the first edit with the row under the
+// archive lock. Independent appends commute. A deletion must not be undone
+// by a stale window, and divergent edits must not silently replace each other.
+function reconcileSession(base: ChatSession | undefined, local: ChatSession, remote: ChatSession) {
+  const original = new Map(base?.messages.map(message => [message.id, message]))
+  const edits = new Map(local.messages.map(message => [message.id, message]))
+  const messages: ChatMessage[] = []
+  for (const current of remote.messages) {
+    const prior = original.get(current.id)
+    const edit = edits.get(current.id)
+    edits.delete(current.id)
+    if (prior && !edit) continue
+    if (!edit || JSON.stringify(edit) === JSON.stringify(prior)) {
+      messages.push(current)
+      continue
+    }
+    const latest = JSON.stringify(current)
+    if (latest !== JSON.stringify(prior) && latest !== JSON.stringify(edit)) {
+      throw new Error('Concurrent chat message edit')
+    }
+    messages.push(edit)
+  }
+  for (const edit of edits.values()) if (!original.has(edit.id)) messages.push(edit)
+  messages.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+  return {
+    ...local,
+    title: local.title === base?.title ? remote.title : local.title,
+    lastActiveAt: Math.max(remote.lastActiveAt, local.lastActiveAt),
+    messages: messages.slice(-MAX_MESSAGES_PER_SESSION),
+  }
+}
+
 // A burst of streaming updates retains only the latest sanitized version
 // of each changed session. Resolve against shared storage at flush time.
 class SessionEdits extends Map<string, ChatSession | null> {
+  baseline?: string | null
   replacement?: ChatSession[]
   legacy?: ChatSession | null
 
@@ -146,8 +179,23 @@ class SessionEdits extends Map<string, ChatSession | null> {
     const parsed: unknown = raw === null ? (this.legacy ? [this.legacy] : []) : JSON.parse(raw)
     if (!Array.isArray(parsed)) throw new SyntaxError('Invalid chat archive')
     const sessions = this.replacement ?? normalizeChatSessionsForStorage(parsed)
+    // Parse the older snapshot only on contention, never on the input path.
+    const changed = !this.replacement && this.baseline !== undefined && raw !== this.baseline
+    const bases = changed && this.baseline ? normalizeChatSessionsForStorage(JSON.parse(this.baseline)) : []
     const next = sessions.filter(session => !this.has(session.id))
-    for (const session of this.values()) if (session) next.push(session)
+    for (const [id, session] of this) {
+      if (!session) continue
+      if (!changed) {
+        next.push(session)
+        continue
+      }
+      const base = bases.find(row => row.id === id)
+      const current = sessions.find(row => row.id === id)
+      if (base && !current) continue
+      next.push(current && JSON.stringify(current) !== JSON.stringify(base)
+        ? reconcileSession(base, session, current)
+        : session)
+    }
     return dropOldestBeyondCap(next)
   }
 }
@@ -169,7 +217,8 @@ function readSessions(selectedId?: string): ChatSession[] {
       return structuredClone(selectedId === undefined ? sessions : sessions.filter(item => item.id === selectedId))
     } catch (err) {
       createLogger('storage.chatSessions').error('Pending read failed', { invalidJson: err instanceof SyntaxError })
-      return []
+      // A conflicting pending edit must not hide the committed archive.
+      return normalizeChatSessionsForStorage(readJson<unknown>(CHAT_SESSIONS_STORAGE_KEY, []))
     }
   }
   const raw = readJson<unknown>(CHAT_SESSIONS_STORAGE_KEY, [])
@@ -226,8 +275,9 @@ export function getChatSession(id: string): ChatSession | null {
 function editSession(id: string, session: ChatSession | null) {
   const pending = pendingWriteInput(CHAT_SESSIONS_STORAGE_KEY)
   const edits = pending instanceof SessionEdits ? pending : new SessionEdits()
-  if (!pending && window.localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY) === null) {
-    edits.legacy = migrateLegacyFlatChat()
+  if (!edits.replacement && edits.baseline === undefined) {
+    edits.baseline = window.localStorage.getItem(CHAT_SESSIONS_STORAGE_KEY)
+    if (!pending && edits.baseline === null) edits.legacy = migrateLegacyFlatChat()
   }
   edits.delete(id)
   edits.set(id, session)
