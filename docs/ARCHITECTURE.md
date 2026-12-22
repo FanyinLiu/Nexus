@@ -111,8 +111,13 @@ messages each. Timed merges use a shared Web Lock across renderers. Only one loc
 per renderer waits for the archive. A newer edit waits for its own debounce
 deadline. Settings and the Dream log use separate locks through the same helper.
 Synchronous shutdown writes and environments without Web Locks cannot provide
-cross-window exclusion. Edits to the same session ID use the last committed
-version.
+cross-window exclusion. Each batch retains the serialized archive at the
+first edit and parses that baseline only if storage changes before flush.
+Independent appends to a session merge by message ID. Deletes take priority.
+Divergent edits to one message fail the flush and keep the committed archive
+readable. Pending edits remain in memory, so closing a renderer before
+resolution can still lose the uncommitted edit. The check cannot detect a
+write between the final read and write without a shared lock.
 
 The pet renderer owns configuration sync for the main-process MCP host and
 the optional game gateways. Both windows subscribe to shared settings. Closing
