@@ -459,3 +459,20 @@ test('lifecycle helpers stay pure (no DOM / Pixi side effects in module body)', 
     /Remaining measurement gap: packaged GPU\/memory proof/,
   )
 })
+
+test('disposed canvas releases a late model exactly once without destroying a live one', async () => {
+  for (const dispose of [false, true]) {
+    const owner = createLive2DAsyncOwnershipCoordinator()
+    let count = 0
+    const model = { destroy() { count++ } }
+    const load = owner.runLoad(async () => model, noDeadline, owner.destroyLateModel)
+    if (dispose) {
+      owner.dispose()
+      await assert.rejects(load, /aborted/)
+      assert.equal(count, 1)
+    } else {
+      assert.equal(await load, model)
+      assert.equal(count, 0)
+    }
+  }
+})
